@@ -11,222 +11,173 @@ import {
 
 import { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'expo-router';
-import {
-  queryJson,
-  registerUserActivity,
-  verificarTarefasConcluidas,
-} from '@/services/api';
+import { queryJson, registerUserActivity } from '@/services/api';
 import { useSession } from '@/hooks/useSession';
 import { Ionicons } from '@expo/vector-icons';
 
-interface DadosSeparacao {
+interface ItemDisponivel {
   NUTAREFA: number;
+  SEQUENCIA: number;
   NUNOTA: number;
   OC: number;
   CODPROD: number;
   DESCRPROD: string;
+  REFERENCIA: string;
   CONTROLE: string;
   CODENDORIGEM: number;
   ENDORIG: string;
   CODENDDESTINO: number;
   ENDDESTINO: string;
-  QTD_CAIXAS: number;
-  ESTOQUEVOLPAD: number;
-  COD_SITUACAO: number;
+  QTD_BIPAR: number;
+  ESTOQUE: number;
+  SAIDASPEND: number;
   CODUSU: number | null;
   NOMEUSU: string;
-  CONCLUIDA: boolean;
+  COD_SITUACAO: number;
+  BLOQUEADO: number;
+  PRIORIDADE: number;
 }
 
-interface TarefaElegivel {
-  tarefa: DadosSeparacao;
-  prioridade: number; // 1 = em andamento (usuário), 2 = não iniciada (usuário), 3 = sem vínculo
-  temEstoque: boolean;
-  bloqueios: {
-    REFERENCIA: string;
-    LOTE: string;
-    ESTOQUE: number;
-    SAIDASPEND: number;
-  }[];
+interface ItemEmExecucao {
+  NUTAREFA: number;
+  SEQUENCIA: number;
+  NUNOTA: number;
+  OC: number;
 }
 
-const SQL_VALIDACAO_ESTOQUE = (nutarefa: number) => `
-  SELECT
+// ============================================================
+// Se o usuário tiver QUALQUER item em SITUACAO='E' vinculado a
+// ele, ele é OBRIGADO a finalizar (F) ou rejeitar (voltar p/ A
+// e limpar CODUSUEXEC) antes de pegar outro.
+// ============================================================
+const SQL_ITEM_EM_EXECUCAO = (usuarioLogado: string) => `
+  SELECT TOP 1
       ITT.NUTAREFA,
-      ISNULL(TSEP.NUNOTA, 0)                 AS NUNOTA,
-      ISNULL(TSEP.ORDEMCARGA, 0)             AS OC,
-      ISNULL(TSEP.NUSEPARACAO, 0)            AS NUSEPARACAO,
-      ITT.CODPROD,
-      ISNULL(P.DESCRPROD, '')                AS DESCRPROD,
-      ISNULL(P.REFERENCIA, '')               AS REFERENCIA,
-      ITT.CONTROLE                           AS LOTE,
-      ITT.CODENDORIGEM,
-      ISNULL(ENDORIG.ENDERECO, '')           AS ENDERECO,
-      ISNULL(EST.CODVOL, '')                 AS UNIDADE_ESTOQUE,
-      ISNULL(EST.ESTOQUE, 0)                 AS ESTOQUE,
-      ISNULL(EST.SAIDASPEND, 0)              AS SAIDASPEND,
-      ISNULL(VOA.CODBARRA, '')               AS CODBARRA,
-      ISNULL(VOA.QUANTIDADE, 1)              AS QTD_POR_CAIXA,
-      CASE
-          WHEN ISNULL(EST.SAIDASPEND, 0) <= 0 THEN 0
-          WHEN EST.CODVOL = 'CX' THEN EST.SAIDASPEND
-          WHEN EST.CODVOL = 'UN' AND ISNULL(VOA.QUANTIDADE, 0) > 0
-              THEN CAST(EST.SAIDASPEND AS DECIMAL(10,2)) / VOA.QUANTIDADE
-          ELSE EST.SAIDASPEND
-      END AS QTD_BIPAR,
-      CASE
-          WHEN EST.CODEND IS NULL THEN 1
-          WHEN ISNULL(EST.SAIDASPEND, 0) > ISNULL(EST.ESTOQUE, 0) THEN 1
-          ELSE 0
-      END AS BLOQUEADO
+      ITT.SEQUENCIA,
+      ISNULL(TSEP.NUNOTA, 0)       AS NUNOTA,
+      ISNULL(TSEP.ORDEMCARGA, 0)   AS OC
   FROM SANKHYA.TGWITT ITT
   INNER JOIN SANKHYA.TGWSEP TSEP
       ON TSEP.NUTAREFA = ITT.NUTAREFA
-  LEFT JOIN SANKHYA.TGWEST EST
-      ON EST.CODEND   = ITT.CODENDORIGEM
-     AND EST.CODPROD  = ITT.CODPROD
-     AND EST.CONTROLE = ITT.CONTROLE
-  LEFT JOIN SANKHYA.TGFPRO P
-      ON P.CODPROD = ITT.CODPROD
-  LEFT JOIN SANKHYA.TGWEND ENDORIG
-      ON ENDORIG.CODEND = ITT.CODENDORIGEM
-  LEFT JOIN SANKHYA.TGFVOA VOA
-      ON VOA.CODPROD = ITT.CODPROD
-     AND VOA.CODVOL  = 'CX'
-  WHERE ITT.NUTAREFA = ${Number(nutarefa)}
-  ORDER BY ITT.CODPROD, ITT.CONTROLE
+  WHERE ITT.SITUACAO = 'E'
+    AND ITT.CODUSUEXEC = (
+        SELECT CODUSU FROM SANKHYA.TSIUSU
+        WHERE NOMEUSU = '${usuarioLogado}'
+    )
+  ORDER BY ITT.NUTAREFA DESC, ITT.SEQUENCIA ASC
 `;
 
-const SQL_LISTA_SEPARACOES = (usuarioLogado: string) => `
-  WITH ESTOQUE_AGRUPADO AS (
+async function buscarItemEmExecucaoDoUsuario(
+  usuarioLogado: string
+): Promise<ItemEmExecucao | null> {
+  const result = await queryJson('DbExplorerSP.executeQuery', {
+    sql: SQL_ITEM_EM_EXECUCAO(usuarioLogado),
+  });
+  const rows: any[] = result?.rows ?? [];
+  if (rows.length === 0) return null;
+  return {
+    NUTAREFA: Number(rows[0][0]) || 0,
+    SEQUENCIA: Number(rows[0][1]) || 0,
+    NUNOTA: Number(rows[0][2]) || 0,
+    OC: Number(rows[0][3]) || 0,
+  };
+}
+
+// ============================================================
+// Lista itens DISPONÍVEIS (SITUACAO='A' e sem usuário)
+// de TODAS as tarefas, com priorização por usuário.
+// ============================================================
+const SQL_LISTA_ITENS_DISPONIVEIS = (usuarioLogado: string) => `
+  WITH BASE AS (
       SELECT
-          CODEND,
-          CODPROD,
-          CONTROLE,
-          SUM(ESTOQUEVOLPAD) AS ESTOQUEVOLPAD
-      FROM SANKHYA.TGWEST
-      GROUP BY
-          CODEND,
-          CODPROD,
-          CONTROLE
-  ),
-  BASE AS (
-      SELECT
-          TSEP.NUNOTA,
           ITT.NUTAREFA,
-          TSEP.ORDEMCARGA AS OC,
-
+          ITT.SEQUENCIA,
+          ISNULL(TSEP.NUNOTA, 0)                 AS NUNOTA,
+          ISNULL(TSEP.ORDEMCARGA, 0)             AS OC,
           ITT.CODPROD,
-          P.DESCRPROD,
-          ITT.CONTROLE,
-
+          ISNULL(P.DESCRPROD, '')                AS DESCRPROD,
+          ISNULL(P.REFERENCIA, '')               AS REFERENCIA,
+          ISNULL(ITT.CONTROLE, '')               AS CONTROLE,
           ITT.CODENDORIGEM,
-          ENDORIG.ENDERECO AS ENDORIG,
-
-          ITT.CODENDDESTINO,
-          ENDDEST.ENDERECO AS ENDDESTINO,
-
-          ITT.QTDORIG AS QUANTIDADE,
-          ITT.CODVOLORIG,
-
-          ISNULL(EST.ESTOQUEVOLPAD, 0) AS ESTOQUEVOLPAD,
-
+          ISNULL(ENDORIG.ENDERECO, '')           AS ENDORIG,
+          ISNULL(ITT.CODENDDESTINO, 0)           AS CODENDDESTINO,
+          ISNULL(ENDDEST.ENDERECO, '')           AS ENDDESTINO,
+          ISNULL(ITT.QTDORIG, 0)                 AS QTD_BIPAR,
+          ISNULL(EST.ESTOQUE, 0)                 AS ESTOQUE,
+          ISNULL(EST.SAIDASPEND, 0)              AS SAIDASPEND,
+          ITT.CODUSUEXEC                         AS CODUSU,
+          ISNULL(USUEXEC.NOMEUSU, '')            AS NOMEUSU,
+          TSEP.SITUACAO                          AS COD_SITUACAO,
           CASE
-              WHEN V.QUANTIDADE IS NULL OR V.QUANTIDADE = 0
-                  THEN 0
-              ELSE CAST(
-                  ISNULL(EST.ESTOQUEVOLPAD, 0) / V.QUANTIDADE
-                  AS DECIMAL(10,2)
-              )
-          END AS QTD_CAIXAS,
-
-          TSEP.NUSEPARACAO,
-
-          ITT.CODUSUEXEC AS CODUSU,
-          USUEXEC.NOMEUSU,
-
-          TSEP.SITUACAO AS COD_SITUACAO,
-
-          ROW_NUMBER() OVER (
-              PARTITION BY ITT.NUTAREFA
-              ORDER BY ITT.NUTAREFA DESC
-          ) AS RN
-
+              WHEN EST.CODEND IS NULL THEN 1
+              WHEN ISNULL(ITT.QTDORIG, 0) > ISNULL(EST.ESTOQUE, 0) THEN 1
+              ELSE 0
+          END AS BLOQUEADO,
+          CASE
+              WHEN ITT.CODUSUEXEC = (
+                  SELECT CODUSU FROM SANKHYA.TSIUSU
+                  WHERE NOMEUSU = '${usuarioLogado}'
+              ) AND TSEP.SITUACAO = 2 THEN 0
+              WHEN ITT.CODUSUEXEC = (
+                  SELECT CODUSU FROM SANKHYA.TSIUSU
+                  WHERE NOMEUSU = '${usuarioLogado}'
+              ) THEN 1
+              WHEN ITT.CODUSUEXEC IS NULL THEN 2
+              ELSE 99
+          END AS PRIORIDADE
       FROM SANKHYA.TGWITT ITT
-
       INNER JOIN SANKHYA.TGWSEP TSEP
           ON TSEP.NUTAREFA = ITT.NUTAREFA
-
-      LEFT JOIN SANKHYA.TGWEND ENDORIG
-          ON ENDORIG.CODEND = ITT.CODENDORIGEM
-
-      INNER JOIN SANKHYA.TGWEND ENDDEST
-          ON ENDDEST.CODEND = ITT.CODENDDESTINO
-
-      LEFT JOIN ESTOQUE_AGRUPADO EST
-          ON EST.CODEND = ITT.CODENDDESTINO
-         AND EST.CODPROD = ITT.CODPROD
+      LEFT JOIN SANKHYA.TGWEST EST
+          ON EST.CODEND   = ITT.CODENDORIGEM
+         AND EST.CODPROD  = ITT.CODPROD
          AND EST.CONTROLE = ITT.CONTROLE
-
       LEFT JOIN SANKHYA.TGFPRO P
           ON P.CODPROD = ITT.CODPROD
-
-      LEFT JOIN SANKHYA.TGFVOA V
-          ON V.CODPROD = ITT.CODPROD
-         AND V.CODVOL = 'CX'
-
+      LEFT JOIN SANKHYA.TGWEND ENDORIG
+          ON ENDORIG.CODEND = ITT.CODENDORIGEM
+      LEFT JOIN SANKHYA.TGWEND ENDDEST
+          ON ENDDEST.CODEND = ITT.CODENDDESTINO
       LEFT JOIN SANKHYA.TSIUSU USUEXEC
           ON USUEXEC.CODUSU = ITT.CODUSUEXEC
-
       WHERE
           SUBSTRING(ENDDEST.ENDERECO, 1, 5) = '03.70'
           AND TSEP.NUNOTA IS NOT NULL
           AND TSEP.SITUACAO IN (1, 2)
-          AND ITT.SITUACAO IN ('A', 'E')
-          AND (
-              ITT.CODUSUEXEC = (
-                  SELECT CODUSU
-                  FROM SANKHYA.TSIUSU
-                  WHERE NOMEUSU = '${usuarioLogado}'
-              )
-              OR ITT.CODUSUEXEC IS NULL
-          )
+          AND ITT.SITUACAO = 'A'
+          AND ISNULL(ITT.CODUSUEXEC, 0) = 0
   )
   SELECT
       NUTAREFA,
+      SEQUENCIA,
       NUNOTA,
       OC,
       CODPROD,
       DESCRPROD,
+      REFERENCIA,
       CONTROLE,
       CODENDORIGEM,
       ENDORIG,
       CODENDDESTINO,
       ENDDESTINO,
-      QUANTIDADE,
-      CODVOLORIG,
-      ESTOQUEVOLPAD,
-      QTD_CAIXAS,
-      NUSEPARACAO,
+      QTD_BIPAR,
+      ESTOQUE,
+      SAIDASPEND,
       CODUSU,
       NOMEUSU,
-      COD_SITUACAO
+      COD_SITUACAO,
+      BLOQUEADO,
+      PRIORIDADE
   FROM BASE
-  WHERE RN = 1
+  WHERE PRIORIDADE < 99
   ORDER BY
-      CASE
-          WHEN CODUSU = (
-              SELECT CODUSU
-              FROM SANKHYA.TSIUSU
-              WHERE NOMEUSU = '${usuarioLogado}'
-          ) THEN 0
-          ELSE 1
-      END,
-      NUTAREFA DESC
+      PRIORIDADE ASC,
+      NUTAREFA DESC,
+      SEQUENCIA ASC
 `;
 
 export default function SeparacaoScreen() {
-  const { session } = useSession();
+  const { session, loading: sessionLoading } = useSession();
   const router = useRouter();
 
   const [loading, setLoading] = useState(true);
@@ -234,7 +185,7 @@ export default function SeparacaoScreen() {
   const [semTarefasElegiveis, setSemTarefasElegiveis] = useState(false);
 
   const buscarSeparacoes = useCallback(async () => {
-    if (!session?.jsessionid || !session?.username) {
+    if (!session?.username) {
       setError('Sessão não disponível');
       setLoading(false);
       return;
@@ -247,156 +198,94 @@ export default function SeparacaoScreen() {
 
       const usuarioLogado = session.username.replace(/'/g, "''");
 
-      const result = await queryJson('DbExplorerSP.executeQuery', {
-        sql: SQL_LISTA_SEPARACOES(usuarioLogado),
-      });
+      // ==========================================================
+      // 🔒 PRÉ-CHECK OBRIGATÓRIO:
+      // Se o usuário tem QUALQUER TGWITT em SITUACAO='E' com
+      // CODUSUEXEC = ele, ele SÓ pode ir para essa tarefa/sequência.
+      // Precisa finalizar (F) ou rejeitar (A + NULL) para liberar.
+      // ==========================================================
+      const emExecucao = await buscarItemEmExecucaoDoUsuario(usuarioLogado);
 
-      if (!result?.rows || result.rows.length === 0) {
-        setError('Nenhuma separação encontrada');
-        return;
-      }
+      if (emExecucao) {
+        console.log(
+          `🔒 ${session.username} tem item em execução: ` +
+            `NUTAREFA ${emExecucao.NUTAREFA} / SEQ ${emExecucao.SEQUENCIA}. ` +
+            `Redirecionando para retomar.`
+        );
 
-      const separacoesBase: DadosSeparacao[] = result.rows.map(
-        (row: any[]) => ({
-          NUTAREFA: Number(row[0]) || 0,
-          NUNOTA: Number(row[1]) || 0,
-          OC: Number(row[2]) || 0,
-          CODPROD: Number(row[3]) || 0,
-          DESCRPROD: row[4] || '',
-          CONTROLE: row[5] || '',
-          CODENDORIGEM: Number(row[6]) || 0,
-          ENDORIG: row[7] || '',
-          CODENDDESTINO: Number(row[8]) || 0,
-          ENDDESTINO: row[9] || '',
-          ESTOQUEVOLPAD: Number(row[12]) || 0,
-          QTD_CAIXAS: Number(row[13]) || 0,
-          CODUSU: row[15] === null ? null : Number(row[15]),
-          NOMEUSU: row[16] || '',
-          COD_SITUACAO: Number(row[17]) || -1,
-          CONCLUIDA: false,
-        })
-      );
-
-      // Remove as já concluídas (AD_SEPARACAOWMS com STATUS='S')
-      const concluidas = await verificarTarefasConcluidas(
-        separacoesBase.map((s) => s.NUTAREFA)
-      );
-
-      const semConcluidas = separacoesBase
-        .map((s) => ({ ...s, CONCLUIDA: concluidas.has(s.NUTAREFA) }))
-        .filter((s) => !s.CONCLUIDA);
-
-      if (semConcluidas.length === 0) {
-        setError('Todas as separações já foram concluídas');
-        return;
-      }
-
-      // Priorização:
-      //  1 = em andamento do usuário (SITUACAO 2 + CODUSU = usuário)
-      //  2 = não iniciada do usuário (SITUACAO 1 + CODUSU = usuário)
-      //  3 = sem vínculo com usuário (CODUSU null)
-      const priorizadas: TarefaElegivel[] = semConcluidas
-        .map((tarefa) => {
-          let prioridade = 99;
-
-          const nomeUsuarioOk =
-            tarefa.CODUSU !== null &&
-            tarefa.NOMEUSU?.toUpperCase() === session.username.toUpperCase();
-
-          if (tarefa.COD_SITUACAO === 2 && nomeUsuarioOk) {
-            prioridade = 1;
-          } else if (tarefa.COD_SITUACAO === 1 && nomeUsuarioOk) {
-            prioridade = 2;
-          } else if (tarefa.CODUSU === null) {
-            prioridade = 3;
-          }
-
-          return {
-            tarefa,
-            prioridade,
-            temEstoque: true,
-            bloqueios: [],
-          };
-        })
-        .sort((a, b) => {
-          if (a.prioridade !== b.prioridade) {
-            return a.prioridade - b.prioridade;
-          }
-          return b.tarefa.NUTAREFA - a.tarefa.NUTAREFA;
-        });
-
-      // Valida estoque na ordem de prioridade
-      let escolhida: TarefaElegivel | null = null;
-
-      for (const tarefa of priorizadas) {
-        try {
-          const validacao = await queryJson('DbExplorerSP.executeQuery', {
-            sql: SQL_VALIDACAO_ESTOQUE(tarefa.tarefa.NUTAREFA),
-          });
-
-          const rows: any[] = validacao?.rows ?? [];
-
-          const bloqueios = rows
-            .map((row) => ({
-              REFERENCIA: row[6] || '',
-              LOTE: row[7] || '',
-              ESTOQUE: Number(row[11]) || 0,
-              SAIDASPEND: Number(row[12]) || 0,
-              BLOQUEADO: Number(row[16]) || 0,
-            }))
-            .filter((b) => b.BLOQUEADO === 1)
-            .map(({ BLOQUEADO, ...rest }) => rest);
-
-          if (bloqueios.length === 0) {
-            tarefa.temEstoque = true;
-            escolhida = tarefa;
-            break;
-          } else {
-            tarefa.temEstoque = false;
-            tarefa.bloqueios = bloqueios;
-          }
-        } catch (err) {
-          console.error(
-            `❌ Erro na validação de estoque da tarefa ${tarefa.tarefa.NUTAREFA}:`,
-            err
-          );
-          tarefa.temEstoque = false;
-          tarefa.bloqueios = [];
-        }
-      }
-
-      if (escolhida) {
         router.replace({
           pathname: '/separacaoItem',
           params: {
-            nutarefa: String(escolhida.tarefa.NUTAREFA),
-            nunota: String(escolhida.tarefa.NUNOTA),
-            ordemCarga: String(escolhida.tarefa.OC),
+            nutarefa: String(emExecucao.NUTAREFA),
+            sequencia: String(emExecucao.SEQUENCIA),
+            nunota: String(emExecucao.NUNOTA),
+            ordemCarga: String(emExecucao.OC),
           },
         });
         return;
       }
 
-      const bloqueada = priorizadas.find((t) => !t.temEstoque);
-      if (bloqueada) {
-        const lista = bloqueada.bloqueios
-          .slice(0, 5)
-          .map(
-            (b) =>
-              `• Ref ${b.REFERENCIA} / Lote ${b.LOTE}\n` +
-              `  Estoque: ${b.ESTOQUE} | Saída pend.: ${b.SAIDASPEND}`
-          )
-          .join('\n\n');
+      // ==========================================================
+      // Fluxo normal: sem item em execução → lista itens disponíveis
+      // ==========================================================
+      const result = await queryJson('DbExplorerSP.executeQuery', {
+        sql: SQL_LISTA_ITENS_DISPONIVEIS(usuarioLogado),
+      });
 
-        const extra =
-          bloqueada.bloqueios.length > 5
-            ? `\n\n...e mais ${bloqueada.bloqueios.length - 5} item(ns).`
-            : '';
+      const rows: any[] = result?.rows ?? [];
 
+      if (rows.length === 0) {
+        setSemTarefasElegiveis(true);
+        return;
+      }
+
+      const itens: ItemDisponivel[] = rows.map((row) => ({
+        NUTAREFA: Number(row[0]) || 0,
+        SEQUENCIA: Number(row[1]) || 0,
+        NUNOTA: Number(row[2]) || 0,
+        OC: Number(row[3]) || 0,
+        CODPROD: Number(row[4]) || 0,
+        DESCRPROD: row[5] || '',
+        REFERENCIA: row[6] || '',
+        CONTROLE: row[7] || '',
+        CODENDORIGEM: Number(row[8]) || 0,
+        ENDORIG: row[9] || '',
+        CODENDDESTINO: Number(row[10]) || 0,
+        ENDDESTINO: row[11] || '',
+        QTD_BIPAR: Number(row[12]) || 0,
+        ESTOQUE: Number(row[13]) || 0,
+        SAIDASPEND: Number(row[14]) || 0,
+        CODUSU: row[15] === null ? null : Number(row[15]),
+        NOMEUSU: row[16] || '',
+        COD_SITUACAO: Number(row[17]) || -1,
+        BLOQUEADO: Number(row[18]) || 0,
+        PRIORIDADE: Number(row[19]) || 99,
+      }));
+
+      const elegivel = itens.find((i) => i.BLOQUEADO === 0);
+
+      if (elegivel) {
+        router.replace({
+          pathname: '/separacaoItem',
+          params: {
+            nutarefa: String(elegivel.NUTAREFA),
+            sequencia: String(elegivel.SEQUENCIA),
+            nunota: String(elegivel.NUNOTA),
+            ordemCarga: String(elegivel.OC),
+          },
+        });
+        return;
+      }
+
+      const bloqueado = itens.find((i) => i.BLOQUEADO === 1);
+
+      if (bloqueado) {
         Alert.alert(
           'Estoque insuficiente',
-          `Não é possível efetuar a separação da tarefa ${bloqueada.tarefa.NUTAREFA}.\n\n` +
-            `Estoque menor que a saída para:\n\n${lista}${extra}\n\n` +
+          `Não é possível separar o item Ref ${bloqueado.REFERENCIA} / Lote ${bloqueado.CONTROLE} ` +
+            `(tarefa ${bloqueado.NUTAREFA} / seq ${bloqueado.SEQUENCIA}).\n\n` +
+            `Estoque atual: ${bloqueado.ESTOQUE}\n` +
+            `Saída pendente: ${bloqueado.SAIDASPEND}\n\n` +
             `Faça um ressuprimento ou ajuste de estoque.`,
           [
             {
@@ -405,9 +294,10 @@ export default function SeparacaoScreen() {
             },
           ]
         );
-      } else {
-        setSemTarefasElegiveis(true);
+        return;
       }
+
+      setSemTarefasElegiveis(true);
     } catch (err) {
       console.error('❌ Erro na consulta:', err);
       setError(
@@ -416,16 +306,27 @@ export default function SeparacaoScreen() {
     } finally {
       setLoading(false);
     }
-  }, [session?.jsessionid, session?.username, router]);
+  }, [session?.username, router]);
 
+  // ⬇️ Só executa quando o useSession terminou de carregar
   useEffect(() => {
+    if (sessionLoading) return;
+
+    if (!session?.username) {
+      setError('Sessão não disponível');
+      setLoading(false);
+      return;
+    }
+
     buscarSeparacoes();
-  }, [buscarSeparacoes]);
+  }, [sessionLoading, session?.username, buscarSeparacoes]);
 
   const handleVoltar = () => {
     registerUserActivity();
     router.replace('/(tabs)');
   };
+
+  const carregandoGeral = sessionLoading || loading;
 
   return (
     <View style={styles.container}>
@@ -439,10 +340,10 @@ export default function SeparacaoScreen() {
         </TouchableOpacity>
       </View>
 
-      {loading ? (
+      {carregandoGeral ? (
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#FF9800" />
-          <Text style={styles.loadingText}>Buscando próxima tarefa...</Text>
+          <Text style={styles.loadingText}>Buscando próximo item...</Text>
         </View>
       ) : error ? (
         <View style={styles.errorContainer}>
@@ -460,7 +361,7 @@ export default function SeparacaoScreen() {
         <View style={styles.emptyContainer}>
           <Ionicons name="folder-open-outline" size={48} color="#999" />
           <Text style={styles.emptyText}>
-            Nenhuma tarefa disponível para separação no momento.
+            Nenhum item disponível para separação no momento.
           </Text>
           <TouchableOpacity
             style={styles.retryButton}
@@ -473,7 +374,7 @@ export default function SeparacaoScreen() {
       ) : (
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#FF9800" />
-          <Text style={styles.loadingText}>Abrindo tarefa...</Text>
+          <Text style={styles.loadingText}>Abrindo item...</Text>
         </View>
       )}
     </View>
@@ -481,10 +382,7 @@ export default function SeparacaoScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f5f5f5',
-  },
+  container: { flex: 1, backgroundColor: '#f5f5f5' },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -494,21 +392,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#FF9800',
     paddingTop: 38,
   },
-  headerTitle: {
-    fontSize: 17,
-    fontWeight: 'bold',
-    color: 'white',
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  loadingText: {
-    marginTop: 12,
-    color: '#666',
-    fontSize: 14,
-  },
+  headerTitle: { fontSize: 17, fontWeight: 'bold', color: 'white' },
+  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  loadingText: { marginTop: 12, color: '#666', fontSize: 14 },
   errorContainer: {
     flex: 1,
     justifyContent: 'center',
@@ -528,11 +414,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 8,
   },
-  retryButtonText: {
-    color: 'white',
-    fontWeight: 'bold',
-    fontSize: 14,
-  },
+  retryButtonText: { color: 'white', fontWeight: 'bold', fontSize: 14 },
   emptyContainer: {
     flex: 1,
     justifyContent: 'center',

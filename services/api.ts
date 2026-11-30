@@ -801,136 +801,102 @@ export interface ValidacaoEstoque {
   bloqueados: ItemSeparacao[];
 }
 
-const buscarSequenciasTarefa = async (nutarefa: number): Promise<number[]> => {
-  const sql = `
-    SELECT SEQUENCIA
-    FROM SANKHYA.TGWITT
-    WHERE NUTAREFA = ${Number(nutarefa)}
-    ORDER BY SEQUENCIA
-  `;
-  const result = await queryJson('DbExplorerSP.executeQuery', { sql });
-  const rows: any[] = result?.rows ?? [];
-  return rows.map((r) => Number(r[0]) || 0).filter((n) => n > 0);
-};
+export interface ItemDisponivelTarefa {
+  SEQUENCIA: number;
+  CODPROD: number;
+  REFERENCIA: string;
+  LOTE: string;
+  QTD_BIPAR: number;
+}
 
-export const iniciarSeparacaoWMS = async (nutarefa: number): Promise<any> => {
-  const sequencias = await buscarSequenciasTarefa(nutarefa);
-
-  if (sequencias.length === 0) {
-    console.warn(`⚠️ Nenhum item encontrado na TGWITT para a tarefa ${nutarefa}`);
-    return { atualizados: 0 };
-  }
-
-  const resultados: any[] = [];
-
-  for (const sequencia of sequencias) {
-    const requestBody = {
-      dataSet: {
-        rootEntity: 'ItemTarefa',
-        includePresentationFields: 'N',
-        dataRow: {
-          key: {
-            NUTAREFA: { $: nutarefa },
-            SEQUENCIA: { $: sequencia },
-          },
-          localFields: {
-            SITUACAO: { $: 'E' },
-          },
+// Inicia APENAS UMA sequência da tarefa (SITUACAO='E')
+export const iniciarSeparacaoWMS = async (
+  nutarefa: number,
+  sequencia: number
+): Promise<any> => {
+  const requestBody = {
+    dataSet: {
+      rootEntity: 'ItemTarefa',
+      includePresentationFields: 'N',
+      dataRow: {
+        key: {
+          NUTAREFA: { $: nutarefa },
+          SEQUENCIA: { $: sequencia },
         },
-        entity: {
-          fieldset: { list: 'NUTAREFA,SEQUENCIA,SITUACAO' },
+        localFields: {
+          SITUACAO: { $: 'E' },
         },
       },
-    };
-
-    const res = await queryJson('CRUDServiceProvider.saveRecord', requestBody);
-    resultados.push(res);
-  }
-
-  console.log(
-    `▶️ Tarefa ${nutarefa}: ${sequencias.length} item(ns) marcados como 'E'`
-  );
-
-  return { atualizados: sequencias.length, resultados };
+      entity: {
+        fieldset: { list: 'NUTAREFA,SEQUENCIA,SITUACAO' },
+      },
+    },
+  };
+  return await queryJson('CRUDServiceProvider.saveRecord', requestBody);
 };
 
-export const rejeitarSeparacaoWMS = async (nutarefa: number): Promise<any> => {
-  const sequencias = await buscarSequenciasTarefa(nutarefa);
-
-  if (sequencias.length === 0) {
-    console.warn(`⚠️ Nenhum item encontrado na TGWITT para a tarefa ${nutarefa}`);
-    return { atualizados: 0 };
+// Rejeita APENAS UMA sequência (SITUACAO='A' + limpa usuário)
+export const rejeitarSeparacaoWMS = async (
+  nutarefa: number,
+  sequencia: number
+): Promise<any> => {
+  if (!nutarefa || !sequencia) {
+    throw new Error('rejeitarSeparacaoWMS: NUTAREFA e SEQUENCIA são obrigatórios.');
   }
 
-  const resultados: any[] = [];
-
-  for (const sequencia of sequencias) {
-    const requestBody = {
-      dataSet: {
-        rootEntity: 'ItemTarefa',
-        includePresentationFields: 'N',
-        dataRow: {
-          key: {
-            NUTAREFA: { $: nutarefa },
-            SEQUENCIA: { $: sequencia },
-          },
-          localFields: {
-            SITUACAO: { $: 'A' },
-            CODUSUEXEC: { $: null },
-            DHINICIALEXEC: { $: null },
-          },
+  const requestBody = {
+    dataSet: {
+      rootEntity: 'ItemTarefa',
+      includePresentationFields: 'N',
+      dataRow: {
+        key: {
+          NUTAREFA: { $: nutarefa },
+          SEQUENCIA: { $: sequencia },
         },
-        entity: {
-          fieldset: {
-            list: 'NUTAREFA,SEQUENCIA,SITUACAO,CODUSUEXEC,DHINICIALEXEC',
-          },
+        localFields: {
+          SITUACAO: { $: 'A' },
+          CODUSUEXEC: { $: null },
+          DHINICIALEXEC: { $: null },
         },
       },
-    };
+      entity: {
+        fieldset: {
+          list: 'NUTAREFA,SEQUENCIA,SITUACAO,CODUSUEXEC,DHINICIALEXEC',
+        },
+      },
+    },
+  };
 
-    const res = await queryJson('CRUDServiceProvider.saveRecord', requestBody);
-    resultados.push(res);
-  }
+  const res = await queryJson('CRUDServiceProvider.saveRecord', requestBody);
 
   console.log(
-    `◀️ Tarefa ${nutarefa}: ${sequencias.length} item(ns) rejeitados para 'A'`
+    `◀️ Tarefa ${nutarefa} / SEQ ${sequencia} rejeitada para 'A' (fila)`
   );
 
-  return { atualizados: sequencias.length, resultados };
+  return res;
 };
 
 // ==================== CONTROLE DE STATUS DA SEPARAÇÃO (LABOTRAT) ====================
 //
 // Fluxo em AD_SEPARACAOWMS:
-//   INICIAR  → cria a linha COMPLETA (todos os campos) com STATUS='A', VOLUMES=''
-//   CONCLUIR → atualiza apenas VOLUMES + STATUS='S'
-//   REJEITAR → atualiza apenas STATUS='X'
+//   INICIAR  → cria/atualiza a linha DO ITEM (NUTAREFA+SEQUENCIA) com STATUS='A'
+//   CONCLUIR → atualiza VOLUMES + STATUS='S' DAQUELE item
+//   REJEITAR → atualiza STATUS='X' DAQUELE item
 //
-// ⚠️ A linha é criada UMA vez, no iniciar, com TODOS os campos (NUNOTA,
-//    NUTAREFA, NUSEPARACAO, ORDEMCARGA, CODPROD, DESCRPROD, REFERENCIA,
-//    CONTROLE, USUARIO, STATUS). O VOLUMES só é preenchido no concluir.
-//
-// ⚠️ Concluir e rejeitar SÓ fazem UPDATE na linha existente (buscada por
-//    CODIGO). Nunca INSERT — assim não há duplicata.
-//
-// ⚠️ O Sankhya não permite DELETE via API. Rejeitar marca STATUS='X' e
-//    as triggers LABOTRAT ignoram 'X' (só reagem a 'A' ou 'S').
+// ⚠️ A chave lógica é NUTAREFA + SEQUENCIA.
 
 const normalizarControle = (c: string | null | undefined): string =>
   (c ?? '').trim();
 
-const buscarCodigoLinhaSeparacao = async (
+const buscarCodigoLinhaSeparacaoPorSeq = async (
   nutarefa: number,
-  codprod: number,
-  controle: string
+  sequencia: number
 ): Promise<number | null> => {
-  const controleNorm = normalizarControle(controle).replace(/'/g, "''");
   const sql = `
     SELECT TOP 1 CODIGO
     FROM SANKHYA.AD_SEPARACAOWMS
-    WHERE NUTAREFA = ${Number(nutarefa)}
-      AND CODPROD  = ${Number(codprod)}
-      AND ISNULL(LTRIM(RTRIM(CONTROLE)), '') = '${controleNorm}'
+    WHERE NUTAREFA  = ${Number(nutarefa)}
+      AND SEQUENCIA = ${Number(sequencia)}
   `;
   const res = await queryJson('DbExplorerSP.executeQuery', { sql });
   const rows: any[] = res?.rows ?? [];
@@ -938,13 +904,13 @@ const buscarCodigoLinhaSeparacao = async (
 };
 
 /**
- * Cria a linha COMPLETA de um item com STATUS='A' e VOLUMES=''.
- * Se já existir (mesmo NUTAREFA+CODPROD+CONTROLE), faz UPDATE mantendo
- * todos os dados e reiniciando STATUS='A' (caso venha de 'X' de rejeição).
+ * Cria/atualiza a linha COMPLETA de UM item (NUTAREFA+SEQUENCIA)
+ * com STATUS='A' e VOLUMES=''.
  */
 const criarLinhaSeparacao = async (data: {
   NUNOTA: number;
   NUTAREFA: number;
+  SEQUENCIA: number;
   NUSEPARACAO: number;
   ORDEMCARGA: number;
   CODPROD: number;
@@ -955,16 +921,16 @@ const criarLinhaSeparacao = async (data: {
 }): Promise<void> => {
   const CONTROLE = normalizarControle(data.CONTROLE);
 
-  const codigoExistente = await buscarCodigoLinhaSeparacao(
+  const codigoExistente = await buscarCodigoLinhaSeparacaoPorSeq(
     data.NUTAREFA,
-    data.CODPROD,
-    CONTROLE
+    data.SEQUENCIA
   );
 
   const dataRow: any = {
     localFields: {
       NUNOTA: { $: data.NUNOTA },
       NUTAREFA: { $: data.NUTAREFA },
+      SEQUENCIA: { $: data.SEQUENCIA },
       NUSEPARACAO: { $: data.NUSEPARACAO },
       ORDEMCARGA: { $: data.ORDEMCARGA },
       CODPROD: { $: data.CODPROD },
@@ -989,7 +955,7 @@ const criarLinhaSeparacao = async (data: {
       entity: {
         fieldset: {
           list:
-            'CODIGO,NUNOTA,NUTAREFA,NUSEPARACAO,ORDEMCARGA,CODPROD,DESCRPROD,REFERENCIA,CONTROLE,VOLUMES,USUARIO,STATUS',
+            'CODIGO,NUNOTA,NUTAREFA,SEQUENCIA,NUSEPARACAO,ORDEMCARGA,CODPROD,DESCRPROD,REFERENCIA,CONTROLE,VOLUMES,USUARIO,STATUS',
         },
       },
     },
@@ -999,18 +965,23 @@ const criarLinhaSeparacao = async (data: {
 };
 
 /**
- * INICIAR: cria a linha COMPLETA de cada item da tarefa com STATUS='A'.
- * Grava NUNOTA, NUTAREFA, NUSEPARACAO, ORDEMCARGA, CODPROD, DESCRPROD,
- * REFERENCIA, CONTROLE, USUARIO. VOLUMES fica vazio (só no concluir).
+ * INICIAR: cria a linha COMPLETA de UM ÚNICO item da tarefa (SEQUENCIA)
+ * com STATUS='A'.
  */
 export const marcarSeparacaoIniciada = async (
   nutarefa: number,
+  sequencia: number,
   usuario: string
 ): Promise<void> => {
-  const sqlItens = `
+  if (!nutarefa || !sequencia) {
+    throw new Error('marcarSeparacaoIniciada: NUTAREFA e SEQUENCIA são obrigatórios.');
+  }
+
+  const sqlItem = `
     SELECT
         ISNULL(TSEP.NUNOTA, 0)        AS NUNOTA,
         ITT.NUTAREFA,
+        ITT.SEQUENCIA,
         ISNULL(TSEP.NUSEPARACAO, 0)   AS NUSEPARACAO,
         ISNULL(TSEP.ORDEMCARGA, 0)    AS ORDEMCARGA,
         ITT.CODPROD,
@@ -1022,124 +993,145 @@ export const marcarSeparacaoIniciada = async (
         ON TSEP.NUTAREFA = ITT.NUTAREFA
     LEFT JOIN SANKHYA.TGFPRO P
         ON P.CODPROD = ITT.CODPROD
-    WHERE ITT.NUTAREFA = ${Number(nutarefa)}
+    WHERE ITT.NUTAREFA  = ${Number(nutarefa)}
+      AND ITT.SEQUENCIA = ${Number(sequencia)}
   `;
-  const resItens = await queryJson('DbExplorerSP.executeQuery', {
-    sql: sqlItens,
-  });
-  const itens: any[] = resItens?.rows ?? [];
 
-  if (itens.length === 0) {
-    throw new Error(`Nenhum item encontrado para NUTAREFA ${nutarefa}`);
-  }
-
-  for (const row of itens) {
-    await criarLinhaSeparacao({
-      NUNOTA: Number(row[0]) || 0,
-      NUTAREFA: Number(row[1]) || 0,
-      NUSEPARACAO: Number(row[2]) || 0,
-      ORDEMCARGA: Number(row[3]) || 0,
-      CODPROD: Number(row[4]) || 0,
-      DESCRPROD: row[5] || '',
-      REFERENCIA: row[6] || '',
-      CONTROLE: row[7] || '',
-      USUARIO: usuario,
-    });
-  }
-};
-
-/**
- * CONCLUIR: atualiza VOLUMES + STATUS='S' em cada linha da tarefa.
- *
- * `volumesPorItem`: mapa key = `${CODPROD}-${CONTROLE}` → "bipado / total"
- * (ou qualquer string que você queira gravar em VOLUMES).
- */
-export const marcarSeparacaoFinalizada = async (
-  nutarefa: number,
-  volumesPorItem: Record<string, string>
-): Promise<void> => {
-  const sql = `
-    SELECT CODIGO, CODPROD, ISNULL(CONTROLE, '') AS CONTROLE
-    FROM SANKHYA.AD_SEPARACAOWMS
-    WHERE NUTAREFA = ${Number(nutarefa)}
-  `;
-  const res = await queryJson('DbExplorerSP.executeQuery', { sql });
+  const res = await queryJson('DbExplorerSP.executeQuery', { sql: sqlItem });
   const rows: any[] = res?.rows ?? [];
 
   if (rows.length === 0) {
     throw new Error(
-      `Linha de status não encontrada para NUTAREFA ${nutarefa}.`
+      `Item não encontrado: NUTAREFA ${nutarefa} / SEQUENCIA ${sequencia}`
     );
   }
 
-  for (const row of rows) {
-    const codigo = Number(row[0]) || 0;
-    const codprod = Number(row[1]) || 0;
-    const controle = normalizarControle(row[2]);
+  const row = rows[0];
 
-    const chave = `${codprod}-${controle}`;
-    const volumes = volumesPorItem[chave] ?? '';
-
-    const requestBody = {
-      dataSet: {
-        rootEntity: 'AD_SEPARACAOWMS',
-        includePresentationFields: 'N',
-        dataRow: {
-          key: { CODIGO: { $: codigo } },
-          localFields: {
-            VOLUMES: { $: volumes },
-            STATUS: { $: 'S' },
-          },
-        },
-        entity: {
-          fieldset: { list: 'CODIGO,VOLUMES,STATUS' },
-        },
-      },
-    };
-
-    await queryJson('CRUDServiceProvider.saveRecord', requestBody);
-  }
+  await criarLinhaSeparacao({
+    NUNOTA: Number(row[0]) || 0,
+    NUTAREFA: Number(row[1]) || 0,
+    SEQUENCIA: Number(row[2]) || 0,
+    NUSEPARACAO: Number(row[3]) || 0,
+    ORDEMCARGA: Number(row[4]) || 0,
+    CODPROD: Number(row[5]) || 0,
+    DESCRPROD: row[6] || '',
+    REFERENCIA: row[7] || '',
+    CONTROLE: row[8] || '',
+    USUARIO: usuario,
+  });
 };
 
 /**
- * REJEITAR: marca STATUS='X' em todas as linhas da tarefa.
- * A linha permanece com todos os dados — só o STATUS muda.
+ * CONCLUIR: atualiza VOLUMES + STATUS='S' APENAS na linha do item
+ * (NUTAREFA + SEQUENCIA).
  */
-export const limparSeparacao = async (nutarefa: number): Promise<void> => {
-  const sql = `
-    SELECT CODIGO
-    FROM SANKHYA.AD_SEPARACAOWMS
-    WHERE NUTAREFA = ${Number(nutarefa)}
-  `;
-  const res = await queryJson('DbExplorerSP.executeQuery', { sql });
-  const rows: any[] = res?.rows ?? [];
+export const marcarSeparacaoFinalizada = async (
+  nutarefa: number,
+  sequencia: number,
+  volumes: string
+): Promise<void> => {
+  if (!nutarefa || !sequencia) {
+    throw new Error('marcarSeparacaoFinalizada: NUTAREFA e SEQUENCIA são obrigatórios.');
+  }
 
-  if (rows.length === 0) {
+  const codigo = await buscarCodigoLinhaSeparacaoPorSeq(nutarefa, sequencia);
+
+  if (!codigo) {
+    throw new Error(
+      `Linha de status não encontrada para NUTAREFA ${nutarefa} / SEQ ${sequencia}.`
+    );
+  }
+
+  const requestBody = {
+    dataSet: {
+      rootEntity: 'AD_SEPARACAOWMS',
+      includePresentationFields: 'N',
+      dataRow: {
+        key: { CODIGO: { $: codigo } },
+        localFields: {
+          VOLUMES: { $: volumes || '' },
+          STATUS: { $: 'S' },
+        },
+      },
+      entity: {
+        fieldset: { list: 'CODIGO,VOLUMES,STATUS' },
+      },
+    },
+  };
+
+  await queryJson('CRUDServiceProvider.saveRecord', requestBody);
+};
+
+/**
+ * REJEITAR: marca STATUS='X' APENAS na linha do item (NUTAREFA + SEQUENCIA).
+ */
+export const limparSeparacao = async (
+  nutarefa: number,
+  sequencia: number
+): Promise<void> => {
+  if (!nutarefa || !sequencia) {
+    throw new Error('limparSeparacao: NUTAREFA e SEQUENCIA são obrigatórios.');
+  }
+
+  const codigo = await buscarCodigoLinhaSeparacaoPorSeq(nutarefa, sequencia);
+
+  if (!codigo) {
     console.warn(
-      `⚠️ Nenhuma linha para NUTAREFA ${nutarefa} — nada a limpar.`
+      `⚠️ Nenhuma linha para NUTAREFA ${nutarefa} / SEQ ${sequencia} — nada a limpar.`
     );
     return;
   }
 
-  for (const row of rows) {
-    const codigo = Number(row[0]) || 0;
-
-    const requestBody = {
-      dataSet: {
-        rootEntity: 'AD_SEPARACAOWMS',
-        includePresentationFields: 'N',
-        dataRow: {
-          key: { CODIGO: { $: codigo } },
-          localFields: { STATUS: { $: 'X' } },
-        },
-        entity: {
-          fieldset: { list: 'CODIGO,STATUS' },
-        },
+  const requestBody = {
+    dataSet: {
+      rootEntity: 'AD_SEPARACAOWMS',
+      includePresentationFields: 'N',
+      dataRow: {
+        key: { CODIGO: { $: codigo } },
+        localFields: { STATUS: { $: 'X' } },
       },
-    };
+      entity: {
+        fieldset: { list: 'CODIGO,STATUS' },
+      },
+    },
+  };
 
-    await queryJson('CRUDServiceProvider.saveRecord', requestBody);
-  }
+  await queryJson('CRUDServiceProvider.saveRecord', requestBody);
+};
+
+/**
+ * Lista os próximos itens DISPONÍVEIS da tarefa
+ * (SITUACAO='A' e ainda sem usuário vinculado).
+ */
+export const listarProximosItensDisponiveis = async (
+  nutarefa: number
+): Promise<ItemDisponivelTarefa[]> => {
+  const sql = `
+    SELECT
+        ITT.SEQUENCIA,
+        ITT.CODPROD,
+        ISNULL(P.REFERENCIA, '')  AS REFERENCIA,
+        ISNULL(ITT.CONTROLE, '')  AS LOTE,
+        ISNULL(ITT.QTDORIG, 0)    AS QTD_BIPAR
+    FROM SANKHYA.TGWITT ITT
+    LEFT JOIN SANKHYA.TGFPRO P ON P.CODPROD = ITT.CODPROD
+    WHERE ITT.NUTAREFA = ${Number(nutarefa)}
+      AND ITT.SITUACAO = 'A'
+      AND ISNULL(ITT.CODUSUEXEC, 0) = 0
+    ORDER BY ITT.SEQUENCIA
+  `;
+
+  const result = await queryJson('DbExplorerSP.executeQuery', { sql });
+  const rows: any[] = result?.rows ?? [];
+
+  return rows.map((row) => ({
+    SEQUENCIA: Number(row[0]) || 0,
+    CODPROD: Number(row[1]) || 0,
+    REFERENCIA: row[2] || '',
+    LOTE: row[3] || '',
+    QTD_BIPAR: Number(row[4]) || 0,
+  }));
 };
 
 // ==================== SEPARAÇÃO — MOVIMENTAÇÃO DE ESTOQUE ====================
@@ -1471,6 +1463,74 @@ export const verificarTarefasConcluidas = async (
   const result = await queryJson('DbExplorerSP.executeQuery', { sql });
   const rows: any[] = result?.rows ?? [];
   return new Set(rows.map((r) => Number(r[0])));
+};
+
+/**
+ * Verifica se TODOS os itens da tarefa já foram bipados
+ * (comparando o total de TGWITT com o total de AD_SEPARACAOWMS.STATUS='S').
+ *
+ * Importante: não depende do usuário — considera o que TODOS os operadores
+ * já biparam. Quem clicar em Concluir primeiro, conclui a tarefa.
+ */
+export const verificarTodosBipadosWMS = async (
+  nutarefa: number
+): Promise<{ total: number; bipados: number; todosBipados: boolean }> => {
+  const sql = `
+    SELECT
+      (SELECT COUNT(*)
+         FROM SANKHYA.TGWITT
+        WHERE NUTAREFA = ${Number(nutarefa)}) AS TOTAL,
+      (SELECT COUNT(*)
+         FROM SANKHYA.AD_SEPARACAOWMS
+        WHERE NUTAREFA = ${Number(nutarefa)}
+          AND STATUS = 'S') AS BIPADOS
+  `;
+  const result = await queryJson('DbExplorerSP.executeQuery', { sql });
+  const row = result?.rows?.[0] ?? [0, 0];
+  const total = Number(row[0]) || 0;
+  const bipados = Number(row[1]) || 0;
+  return { total, bipados, todosBipados: total > 0 && total === bipados };
+};
+
+/**
+ * Retorna o STATUS atual de uma sequência em AD_SEPARACAOWMS.
+ * Usado para saber se o item atual já pode ser rejeitado ('A')
+ * ou se já foi bipado ('S' — não pode mais rejeitar).
+ */
+export const buscarStatusSeparacaoWMS = async (
+  nutarefa: number,
+  sequencia: number
+): Promise<'A' | 'S' | 'X' | null> => {
+  const sql = `
+    SELECT TOP 1 STATUS
+    FROM SANKHYA.AD_SEPARACAOWMS
+    WHERE NUTAREFA  = ${Number(nutarefa)}
+      AND SEQUENCIA = ${Number(sequencia)}
+  `;
+  const result = await queryJson('DbExplorerSP.executeQuery', { sql });
+  const rows: any[] = result?.rows ?? [];
+  if (rows.length === 0) return null;
+  const s = String(rows[0][0] || '').toUpperCase();
+  return s === 'A' || s === 'S' || s === 'X' ? s : null;
+};
+
+/**
+ * Lista todas as sequências da tarefa com STATUS='S' (já bipadas).
+ * Usado no Concluir: para cada sequência, chamamos moverEstoqueItemWMS.
+ */
+export const listarSequenciasBipadasWMS = async (
+  nutarefa: number
+): Promise<number[]> => {
+  const sql = `
+    SELECT SEQUENCIA
+    FROM SANKHYA.AD_SEPARACAOWMS
+    WHERE NUTAREFA = ${Number(nutarefa)}
+      AND STATUS = 'S'
+    ORDER BY SEQUENCIA
+  `;
+  const result = await queryJson('DbExplorerSP.executeQuery', { sql });
+  const rows: any[] = result?.rows ?? [];
+  return rows.map((r) => Number(r[0]) || 0).filter((n) => n > 0);
 };
 
 // ==================== HELPERS ====================
