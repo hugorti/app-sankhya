@@ -786,11 +786,12 @@ export interface ItemSeparacao {
   LOTE: string;
   CODENDORIGEM: number;
   ENDERECO: string;
-  UNIDADE_ESTOQUE: string;
+  UNIDADE_ESTOQUE: string;   // 'UN' | 'CX' | 'PL' — vem de TGWEST.CODVOL
   ESTOQUE: number;
   SAIDASPEND: number;
+  CODVOLORIG: string;        // ⬅️ NOVO — 'UN' | 'CX' | 'PL' (vem de TGWITT.CODVOLORIG)
   CODBARRA: string;
-  QTD_POR_CAIXA: number;
+  QTD_POR_UNIDADE: number;   // ⬅️ renomeado de QTD_POR_CAIXA
   QTD_BIPAR: number;
   BLOQUEADO: number;
 }
@@ -1089,7 +1090,7 @@ export const limparSeparacao = async (
       includePresentationFields: 'N',
       dataRow: {
         key: { CODIGO: { $: codigo } },
-        localFields: { STATUS: { $: 'X' } },
+        localFields: { STATUS: { $: 'C' } },
       },
       entity: {
         fieldset: { list: 'CODIGO,STATUS' },

@@ -48,12 +48,12 @@ interface ProgressoItem {
   sequencia: number;
   key: string;
   BIPADO: number;
+  enderecoBipado: boolean;
   etapa?: string;
-  idsUnicos?: string[];
   salvoEm: number;
 }
 
-type Etapa = 'PRODUTO' | 'ENDERECO' | 'LOTE' | 'CODIGO' | 'IDUNICO';
+type Etapa = 'ENDERECO' | 'LOTE' | 'CODIGO';
 
 type StatusDestino =
   | 'IDLE'
@@ -63,7 +63,6 @@ type StatusDestino =
   | 'NAO_ENCONTRADO'
   | 'ERRO';
 
-const ID_UNICO_MIN_LEN = 18;
 const POLLING_MS = 5000;
 
 const PROGRESSO_KEY = (nutarefa: number, sequencia: number) =>
@@ -98,12 +97,14 @@ const SQL_ITEM_SEPARACAO = (nutarefa: number, sequencia: number) => `
       ISNULL(EST.CODVOL, '')                 AS UNIDADE_ESTOQUE,
       ISNULL(EST.ESTOQUE, 0)                 AS ESTOQUE,
       ISNULL(EST.SAIDASPEND, 0)              AS SAIDASPEND,
+      UPPER(ISNULL(ITT.CODVOLORIG, 'UN'))    AS CODVOLORIG,
       ISNULL(VOA.CODBARRA, '')               AS CODBARRA,
-      ISNULL(VOA.QUANTIDADE, 1)              AS QTD_POR_CAIXA,
+      ISNULL(VOA.QUANTIDADE, 1)              AS QTD_POR_UNIDADE,
       ISNULL(ITT.QTDORIG, 0)                 AS QTD_BIPAR,
       CASE
           WHEN EST.CODEND IS NULL THEN 1
           WHEN ISNULL(ITT.QTDORIG, 0) > ISNULL(EST.ESTOQUE, 0) THEN 1
+          WHEN UPPER(ISNULL(EST.CODVOL, '')) <> UPPER(ISNULL(ITT.CODVOLORIG, 'UN')) THEN 1
           ELSE 0
       END AS BLOQUEADO
   FROM SANKHYA.TGWITT ITT
@@ -119,7 +120,7 @@ const SQL_ITEM_SEPARACAO = (nutarefa: number, sequencia: number) => `
       ON ENDORIG.CODEND = ITT.CODENDORIGEM
   LEFT JOIN SANKHYA.TGFVOA VOA
       ON VOA.CODPROD = ITT.CODPROD
-     AND VOA.CODVOL  = 'CX'
+     AND VOA.CODVOL  = UPPER(ISNULL(ITT.CODVOLORIG, 'UN'))
   WHERE ITT.NUTAREFA  = ${Number(nutarefa)}
     AND ITT.SEQUENCIA = ${Number(sequencia)}
 `;
@@ -162,13 +163,28 @@ async function carregarItemSeparacaoLocal(
     UNIDADE_ESTOQUE: row[11] || '',
     ESTOQUE: Number(row[12]) || 0,
     SAIDASPEND: Number(row[13]) || 0,
-    CODBARRA: row[14] || '',
-    QTD_POR_CAIXA: Number(row[15]) || 1,
-    QTD_BIPAR: Number(row[16]) || 0,
-    BLOQUEADO: Number(row[17]) || 0,
+    CODVOLORIG: row[14] || 'UN',
+    CODBARRA: row[15] || '',
+    QTD_POR_UNIDADE: Number(row[16]) || 1,
+    QTD_BIPAR: Number(row[17]) || 0,
+    BLOQUEADO: Number(row[18]) || 0,
   };
 
   if (item.BLOQUEADO === 1) {
+    if (
+      item.UNIDADE_ESTOQUE &&
+      item.CODVOLORIG &&
+      item.UNIDADE_ESTOQUE.toUpperCase() !== item.CODVOLORIG.toUpperCase()
+    ) {
+      return {
+        podeSeparar: false,
+        item,
+        motivo:
+          `Estoque no endereço está em "${item.UNIDADE_ESTOQUE}" ` +
+          `mas a separação pede "${item.CODVOLORIG}". ` +
+          `Faça o ajuste/ressuprimento na unidade correta.`,
+      };
+    }
     return {
       podeSeparar: false,
       item,
@@ -199,27 +215,21 @@ export default function SeparacaoItemScreen() {
   const [concluindo, setConcluindo] = useState(false);
   const [rejeitando, setRejeitando] = useState(false);
 
-  // STATUS do item atual em AD_SEPARACAOWMS ('A' = pode rejeitar, 'S' = já bipado)
-  const [statusItem, setStatusItem] = useState<'A' | 'S' | 'X' | null>(null);
+  const [statusItem, setStatusItem] = useState<'A' | 'S' | 'C' | null>(null);
 
-  // ✅ NOVO: indica que o item está 100% bipado localmente, mas o UPDATE
-  // em AD_SEPARACAOWMS ainda não foi disparado (aguarda clique em "Próximo Item")
   const [itemFinalizadoAguardandoProximo, setItemFinalizadoAguardandoProximo] =
     useState(false);
   const [avancando, setAvancando] = useState(false);
 
-  // "Todos bipados" = todos os itens da tarefa estão com STATUS='S'
-  // (vem do banco, considera o que TODOS os operadores já biparam)
   const [todosBipados, setTodosBipados] = useState(false);
   const [aguardandoOutros, setAguardandoOutros] = useState(false);
 
-  const [etapa, setEtapa] = useState<Etapa>('PRODUTO');
+  const [etapa, setEtapa] = useState<Etapa>('ENDERECO');
+  const [enderecoBipado, setEnderecoBipado] = useState(false);
 
-  const [produto, setProduto] = useState('');
   const [endereco, setEndereco] = useState('');
   const [lote, setLote] = useState('');
   const [codigoBarras, setCodigoBarras] = useState('');
-  const [idUnico, setIdUnico] = useState('');
 
   const [enderecoDestino, setEnderecoDestino] = useState('');
   const [modalDestinoVisivel, setModalDestinoVisivel] = useState(false);
@@ -228,39 +238,31 @@ export default function SeparacaoItemScreen() {
   const [descrDestino, setDescrDestino] = useState<string>('');
   const [erroVerificacao, setErroVerificacao] = useState<string | null>(null);
 
-  // IDs únicos do item ATUAL (não acumula entre itens)
-  const [idsUnicos, setIdsUnicos] = useState<string[]>([]);
-
-  const inputProdutoRef = useRef<TextInput>(null);
   const inputEnderecoRef = useRef<TextInput>(null);
   const inputLoteRef = useRef<TextInput>(null);
   const inputCaptureRef = useRef<TextInput>(null);
-  const inputIdUnicoRef = useRef<TextInput>(null);
 
-  const bufferRef = useRef('');
-  const bufferProdutoRef = useRef('');
   const bufferEnderecoRef = useRef('');
   const bufferLoteRef = useRef('');
-  const bufferIdUnicoRef = useRef('');
+  const bufferRef = useRef('');
 
-  const bipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bufferProdutoTimerRef =
-    useRef<ReturnType<typeof setTimeout> | null>(null);
   const bufferEnderecoTimerRef =
     useRef<ReturnType<typeof setTimeout> | null>(null);
   const bufferLoteTimerRef =
     useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bufferIdUnicoTimerRef =
-    useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const etapaRef = useRef<Etapa>('PRODUTO');
+  const carregandoRef = useRef(false);
+  const seqCarregadaRef = useRef<number | null>(null);
+
+  const etapaRef = useRef<Etapa>('ENDERECO');
   useEffect(() => {
     etapaRef.current = etapa;
   }, [etapa]);
 
-  // ==================== BLOQUEIO DO BOTÃO VOLTAR (ANDROID) ====================
+  // ==================== BOTÃO VOLTAR (ANDROID) ====================
 
   useFocusEffect(
     useCallback(() => {
@@ -282,10 +284,10 @@ export default function SeparacaoItemScreen() {
     }, [])
   );
 
-  // ==================== PERSISTÊNCIA (só do item atual) ====================
+  // ==================== PERSISTÊNCIA ====================
 
   const salvarProgressoItemAtual = useCallback(
-    async (bipado: number, etapaAtual: Etapa, ids: string[]) => {
+    async (bipado: number, etapaAtual: Etapa, endBipado: boolean) => {
       if (!nutarefa || !sequencia || !itemAtivo) return;
       try {
         const progresso: ProgressoItem = {
@@ -293,8 +295,8 @@ export default function SeparacaoItemScreen() {
           sequencia,
           key: `${itemAtivo.CODPROD}-${itemAtivo.LOTE}`,
           BIPADO: bipado,
+          enderecoBipado: endBipado,
           etapa: etapaAtual,
-          idsUnicos: ids,
           salvoEm: Date.now(),
         };
         await AsyncStorage.setItem(
@@ -310,41 +312,38 @@ export default function SeparacaoItemScreen() {
 
   const carregarProgressoItem = useCallback(async (): Promise<{
     bipado: number;
+    enderecoBipado: boolean;
     etapaSalva?: Etapa;
-    ids: string[];
   }> => {
     if (!nutarefa || !sequencia) {
-      return { bipado: 0, ids: [] };
+      return { bipado: 0, enderecoBipado: false };
     }
     try {
       const raw = await AsyncStorage.getItem(
         PROGRESSO_KEY(nutarefa, sequencia)
       );
-      if (!raw) return { bipado: 0, ids: [] };
+      if (!raw) return { bipado: 0, enderecoBipado: false };
       const parsed: ProgressoItem = JSON.parse(raw);
       return {
         bipado: parsed.BIPADO ?? 0,
+        enderecoBipado: parsed.enderecoBipado ?? false,
         etapaSalva: parsed.etapa as Etapa | undefined,
-        ids: parsed.idsUnicos ?? [],
       };
     } catch (err) {
       console.warn('⚠️ Não foi possível carregar progresso:', err);
-      return { bipado: 0, ids: [] };
+      return { bipado: 0, enderecoBipado: false };
     }
   }, [nutarefa, sequencia]);
 
-  const limparProgressoItem = useCallback(
-    async (n: number, s: number) => {
-      try {
-        await AsyncStorage.removeItem(PROGRESSO_KEY(n, s));
-      } catch (err) {
-        console.warn('⚠️ Não foi possível limpar progresso:', err);
-      }
-    },
-    []
-  );
+  const limparProgressoItem = useCallback(async (n: number, s: number) => {
+    try {
+      await AsyncStorage.removeItem(PROGRESSO_KEY(n, s));
+    } catch (err) {
+      console.warn('⚠️ Não foi possível limpar progresso:', err);
+    }
+  }, []);
 
-  // ==================== FOCO DOS INPUTS ====================
+  // ==================== FOCO ====================
 
   const focarCapture = useCallback(() => {
     setTimeout(() => {
@@ -354,43 +353,34 @@ export default function SeparacaoItemScreen() {
 
   const focarEtapaAtual = useCallback((etapaAtual: Etapa) => {
     setTimeout(() => {
-      if (etapaAtual === 'PRODUTO') inputProdutoRef.current?.focus();
-      else if (etapaAtual === 'ENDERECO') inputEnderecoRef.current?.focus();
+      if (etapaAtual === 'ENDERECO') inputEnderecoRef.current?.focus();
       else if (etapaAtual === 'LOTE') inputLoteRef.current?.focus();
-      else if (etapaAtual === 'CODIGO') inputCaptureRef.current?.focus();
-      else inputIdUnicoRef.current?.focus();
+      else inputCaptureRef.current?.focus();
     }, 100);
   }, []);
 
   const resetarFormulario = useCallback(() => {
-    setEtapa('PRODUTO');
-    setProduto('');
+    setEtapa('ENDERECO');
+    setEnderecoBipado(false);
     setEndereco('');
     setLote('');
     setCodigoBarras('');
-    setIdUnico('');
-    setIdsUnicos([]);
     setStatusItem(null);
     setItemFinalizadoAguardandoProximo(false);
-    bufferProdutoRef.current = '';
     bufferEnderecoRef.current = '';
     bufferLoteRef.current = '';
     bufferRef.current = '';
-    bufferIdUnicoRef.current = '';
+    seqCarregadaRef.current = null;
     if (bipTimerRef.current) {
       clearTimeout(bipTimerRef.current);
       bipTimerRef.current = null;
     }
-    if (bufferProdutoTimerRef.current)
-      clearTimeout(bufferProdutoTimerRef.current);
+    if (bufferLoteTimerRef.current) clearTimeout(bufferLoteTimerRef.current);
     if (bufferEnderecoTimerRef.current)
       clearTimeout(bufferEnderecoTimerRef.current);
-    if (bufferLoteTimerRef.current) clearTimeout(bufferLoteTimerRef.current);
-    if (bufferIdUnicoTimerRef.current)
-      clearTimeout(bufferIdUnicoTimerRef.current);
   }, []);
 
-  // ==================== POLLING DE TODOS BIPADOS ====================
+  // ==================== POLLING ====================
 
   const pararPolling = useCallback(() => {
     if (pollingRef.current) {
@@ -430,15 +420,25 @@ export default function SeparacaoItemScreen() {
 
   const carregar = useCallback(
     async (seq: number) => {
+      if (carregandoRef.current) {
+        console.log(
+          '⏭️ carregar() já em andamento — ignorando chamada duplicada'
+        );
+        return;
+      }
+      carregandoRef.current = true;
+
       if (!nutarefa || !seq) {
         setError('Tarefa/sequência inválida');
         setLoading(false);
+        carregandoRef.current = false;
         return;
       }
 
       if (!session?.username) {
         setError('Sessão não disponível');
         setLoading(false);
+        carregandoRef.current = false;
         return;
       }
 
@@ -449,26 +449,19 @@ export default function SeparacaoItemScreen() {
         setItemFinalizadoAguardandoProximo(false);
         pararPolling();
 
-        // Se o item JÁ está com STATUS='S' (foi bipado por alguém antes),
-        // não dá pra "pegar ele de novo". Pula pro próximo.
-        const statusExistente = await buscarStatusSeparacaoWMS(
-          nutarefa,
-          seq
-        );
+        const statusExistente = await buscarStatusSeparacaoWMS(nutarefa, seq);
 
         if (statusExistente === 'S') {
           console.log(
             `⏭️ Item ${seq} já está STATUS='S' — pulando para o próximo.`
           );
           await limparProgressoItem(nutarefa, seq);
+          carregandoRef.current = false;
           await tentarProximoItem();
           return;
         }
 
-        // 1) Cria/atualiza a linha em AD_SEPARACAOWMS com STATUS='A'
         await marcarSeparacaoIniciada(nutarefa, seq, session.username);
-
-        // 2) Marca SITUACAO='E' na TGWITT (só desta sequência)
         await iniciarSeparacaoWMS(nutarefa, seq);
 
         setStatusItem('A');
@@ -485,7 +478,8 @@ export default function SeparacaoItemScreen() {
           return;
         }
 
-        const { bipado, etapaSalva, ids } = await carregarProgressoItem();
+        const { bipado, enderecoBipado: endBipado, etapaSalva } =
+          await carregarProgressoItem();
 
         const itemComProgresso: ItemComBipe = {
           ...validacao.item,
@@ -494,10 +488,8 @@ export default function SeparacaoItemScreen() {
         };
 
         setItemAtivo(itemComProgresso);
-        setIdsUnicos(ids);
+        setEnderecoBipado(endBipado);
 
-        // ✅ Se o item já veio 100% bipado do AsyncStorage, precisa clicar
-        // em "Próximo Item" para disparar o UPDATE em AD_SEPARACAOWMS.
         const jaCompleto =
           itemComProgresso.BIPADO >= itemComProgresso.QTD_BIPAR &&
           itemComProgresso.QTD_BIPAR > 0;
@@ -511,31 +503,40 @@ export default function SeparacaoItemScreen() {
         const itemPendente =
           itemComProgresso.BIPADO < itemComProgresso.QTD_BIPAR;
 
-        if (itemPendente && etapaSalva) {
-          setEtapa(etapaSalva);
+        const etapaValida =
+          etapaSalva === 'ENDERECO' ||
+          etapaSalva === 'LOTE' ||
+          etapaSalva === 'CODIGO';
+
+        if (itemPendente && etapaValida) {
+          setEtapa(etapaSalva as Etapa);
         } else {
-          setEtapa('PRODUTO');
+          setEtapa(endBipado ? 'LOTE' : 'ENDERECO');
         }
       } catch (err) {
         console.error('❌ Erro ao carregar item:', err);
         setError(err instanceof Error ? err.message : 'Erro ao carregar item');
       } finally {
         setLoading(false);
-        bufferRef.current = '';
-        bufferProdutoRef.current = '';
+        carregandoRef.current = false;
         bufferEnderecoRef.current = '';
         bufferLoteRef.current = '';
-        bufferIdUnicoRef.current = '';
+        bufferRef.current = '';
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [nutarefa, session?.username, carregarProgressoItem, limparProgressoItem, pararPolling]
+    [
+      nutarefa,
+      session?.username,
+      carregarProgressoItem,
+      limparProgressoItem,
+      pararPolling,
+    ]
   );
 
-  // ==================== PULAR PARA O PRÓXIMO ITEM ====================
+  // ==================== PRÓXIMO ITEM ====================
 
   const tentarProximoItem = useCallback(async () => {
-    // 1) Re-checa se todos os itens da tarefa estão bipados
     const status = await verificarTodosBipadosWMS(nutarefa);
 
     if (status.todosBipados) {
@@ -548,7 +549,6 @@ export default function SeparacaoItemScreen() {
       return;
     }
 
-    // 2) Se ainda NÃO estão todos bipados, tenta pegar o próximo livre
     const proximos = await listarProximosItensDisponiveis(nutarefa);
 
     if (proximos.length > 0) {
@@ -562,9 +562,6 @@ export default function SeparacaoItemScreen() {
       return;
     }
 
-    // 3) Não há próximo livre e ainda não estão todos bipados:
-    //    significa que outros operadores estão segurando itens em 'E'.
-    //    Entra em modo "aguardando" e liga o polling.
     setItemAtivo(null);
     setStatusItem(null);
     setItemFinalizadoAguardandoProximo(false);
@@ -578,7 +575,6 @@ export default function SeparacaoItemScreen() {
     iniciarPollingTodosBipados,
   ]);
 
-  // ⬇️ Só dispara quando o useSession terminou de carregar
   useEffect(() => {
     if (sessionLoading) return;
 
@@ -588,6 +584,14 @@ export default function SeparacaoItemScreen() {
       return;
     }
 
+    if (seqCarregadaRef.current === sequencia) {
+      console.log(
+        `⏭️ Seq ${sequencia} já foi carregada — ignorando useEffect duplicado`
+      );
+      return;
+    }
+    seqCarregadaRef.current = sequencia;
+
     carregar(sequencia);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionLoading, session?.username, sequencia, nutarefa]);
@@ -595,20 +599,14 @@ export default function SeparacaoItemScreen() {
   useEffect(() => {
     return () => {
       if (bipTimerRef.current) clearTimeout(bipTimerRef.current);
-      if (bufferProdutoTimerRef.current)
-        clearTimeout(bufferProdutoTimerRef.current);
+      if (bufferLoteTimerRef.current) clearTimeout(bufferLoteTimerRef.current);
       if (bufferEnderecoTimerRef.current)
         clearTimeout(bufferEnderecoTimerRef.current);
-      if (bufferLoteTimerRef.current)
-        clearTimeout(bufferLoteTimerRef.current);
-      if (bufferIdUnicoTimerRef.current)
-        clearTimeout(bufferIdUnicoTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
     if (sessionLoading || loading || error || !itemAtivo) return;
-    // Se o item está completo, foca o botão "Próximo Item" (visual)
     if (itemAtivo.BIPADO >= itemAtivo.QTD_BIPAR) return;
     focarEtapaAtual(etapa);
   }, [sessionLoading, loading, error, etapa, itemAtivo, focarEtapaAtual]);
@@ -626,42 +624,6 @@ export default function SeparacaoItemScreen() {
 
   const itemAtivoCompleto =
     !!itemAtivo && itemAtivo.BIPADO >= itemAtivo.QTD_BIPAR;
-
-  const proximaEtapa = (etapaAtual: Etapa) => {
-    switch (etapaAtual) {
-      case 'PRODUTO':
-        setEtapa('ENDERECO');
-        break;
-      case 'ENDERECO':
-        setEtapa('LOTE');
-        break;
-      case 'LOTE':
-        setEtapa('CODIGO');
-        break;
-      case 'CODIGO':
-        setEtapa('IDUNICO');
-        break;
-      default:
-        break;
-    }
-  };
-
-  const onChangeProduto = (texto: string) => {
-    const limpo = texto.replace(/\s/g, '');
-    setProduto(limpo);
-    bufferProdutoRef.current = limpo;
-
-    if (bufferProdutoTimerRef.current)
-      clearTimeout(bufferProdutoTimerRef.current);
-    if (!limpo) return;
-
-    bufferProdutoTimerRef.current = setTimeout(() => {
-      const valor = bufferProdutoRef.current;
-      bufferProdutoRef.current = '';
-      confirmarProduto(valor);
-      setTimeout(() => inputProdutoRef.current?.focus(), 50);
-    }, 120);
-  };
 
   const onChangeEndereco = (texto: string) => {
     const fmt = formatarEndereco(texto);
@@ -696,79 +658,7 @@ export default function SeparacaoItemScreen() {
     }, 120);
   };
 
-  const onChangeIdUnico = (texto: string) => {
-    const limpo = texto.replace(/\s/g, '');
-    setIdUnico(limpo);
-    bufferIdUnicoRef.current = limpo;
-
-    if (bufferIdUnicoTimerRef.current)
-      clearTimeout(bufferIdUnicoTimerRef.current);
-    if (!limpo) return;
-
-    bufferIdUnicoTimerRef.current = setTimeout(() => {
-      const valor = bufferIdUnicoRef.current;
-      bufferIdUnicoRef.current = '';
-      confirmarIdUnico(valor);
-      setTimeout(() => inputIdUnicoRef.current?.focus(), 50);
-    }, 120);
-  };
-
-  // ==================== ETAPA 1: PRODUTO ====================
-
-  const confirmarProduto = (valorInformado?: string) => {
-    registerUserActivity();
-
-    if (!itemAtivo) {
-      Alert.alert('Atenção', 'Nenhum item ativo para separar.');
-      return;
-    }
-
-    if (itemAtivoCompleto) {
-      Alert.alert(
-        'Item já completo',
-        'Este item já foi bipado completamente.'
-      );
-      return;
-    }
-
-    const valorBruto = (
-      valorInformado ??
-      bufferProdutoRef.current ??
-      produto
-    ).trim();
-    const valor = valorBruto.toUpperCase();
-    const esperado = (itemAtivo.REFERENCIA || '').trim().toUpperCase();
-
-    if (!valor) {
-      Alert.alert('Produto', 'Bipe a referência do produto.');
-      inputProdutoRef.current?.focus();
-      return;
-    }
-
-    if (!esperado) {
-      Alert.alert(
-        'Produto sem referência',
-        'Este item está sem REFERENCIA no cadastro (TGFPRO). Verifique no Sankhya.'
-      );
-      return;
-    }
-
-    if (valor !== esperado) {
-      Alert.alert(
-        'Produto inválido',
-        `Esperado: ${itemAtivo.REFERENCIA}\nBipado: ${valorBruto}`
-      );
-      setProduto('');
-      bufferProdutoRef.current = '';
-      setTimeout(() => inputProdutoRef.current?.focus(), 100);
-      return;
-    }
-
-    bufferProdutoRef.current = '';
-    proximaEtapa('PRODUTO');
-  };
-
-  // ==================== ETAPA 2: ENDEREÇO ====================
+  // ==================== ETAPA 1: ENDEREÇO (1x) ====================
 
   const confirmarEndereco = (valorInformado?: string) => {
     registerUserActivity();
@@ -778,8 +668,8 @@ export default function SeparacaoItemScreen() {
       return;
     }
 
-    if (itemAtivoCompleto) {
-      Alert.alert('Item já completo', 'Este item já foi bipado.');
+    if (enderecoBipado) {
+      setEtapa('LOTE');
       return;
     }
 
@@ -821,10 +711,14 @@ export default function SeparacaoItemScreen() {
     }
 
     bufferEnderecoRef.current = '';
-    proximaEtapa('ENDERECO');
+    setEndereco('');       // ⬅️ LIMPA O INPUT
+    setEnderecoBipado(true);
+    salvarProgressoItemAtual(itemAtivo.BIPADO, 'LOTE', true);
+    setEtapa('LOTE');
+    setTimeout(() => inputLoteRef.current?.focus(), 100);
   };
 
-  // ==================== ETAPA 3: LOTE ====================
+  // ==================== ETAPA 2: LOTE (Nx) ====================
 
   const confirmarLote = (valorInformado?: string) => {
     registerUserActivity();
@@ -873,10 +767,19 @@ export default function SeparacaoItemScreen() {
     }
 
     bufferLoteRef.current = '';
-    proximaEtapa('LOTE');
+    setLote('');           // ⬅️ LIMPA O INPUT
+    setEtapa('CODIGO');
+    setTimeout(() => inputCaptureRef.current?.focus(), 100);
   };
 
-  // ==================== ETAPA 4: CÓDIGO DE BARRAS ====================
+  // ==================== ETAPA 3: CÓDIGO DE BARRAS (Nx) ====================
+
+  const rotuloUnidade = (): string => {
+    if (!itemAtivo) return 'Código de barras';
+    if (itemAtivo.CODVOLORIG === 'PL') return 'Palete';
+    if (itemAtivo.CODVOLORIG === 'CX') return 'Caixa';
+    return 'Código de barras';
+  };
 
   const confirmarCodigo = (codigoInformado?: string) => {
     registerUserActivity();
@@ -916,7 +819,10 @@ export default function SeparacaoItemScreen() {
     bufferRef.current = '';
 
     if (!codigo) {
-      Alert.alert('Código de barras', 'Bipe o código de barras.');
+      Alert.alert(
+        rotuloUnidade(),
+        `Bipe o código do ${rotuloUnidade().toLowerCase()}.`
+      );
       focarCapture();
       return;
     }
@@ -924,7 +830,7 @@ export default function SeparacaoItemScreen() {
     if (!esperado) {
       Alert.alert(
         'Produto sem código de barras',
-        'Este item está sem CODBARRA no cadastro (TGFVOA). Verifique no Sankhya.'
+        `Este item está sem CODBARRA cadastrado na TGFVOA para a unidade "${itemAtivo.CODVOLORIG}". Verifique no Sankhya.`
       );
       focarCapture();
       return;
@@ -932,145 +838,41 @@ export default function SeparacaoItemScreen() {
 
     if (codigo !== esperado) {
       Alert.alert(
-        'Código de barras inválido',
+        `${rotuloUnidade()} inválido`,
         `Esperado: ${itemAtivo.CODBARRA}\nBipado: ${codigo}`
       );
       focarCapture();
       return;
     }
 
-    proximaEtapa('CODIGO');
+    const novoBipado = Math.min(itemAtivo.BIPADO + 1, itemAtivo.QTD_BIPAR);
+
+    const itemAtualizado: ItemComBipe = {
+      ...itemAtivo,
+      BIPADO: novoBipado,
+    };
+
+    setItemAtivo(itemAtualizado);
+    salvarProgressoItemAtual(novoBipado, 'LOTE', true);
+
+    if (novoBipado >= itemAtivo.QTD_BIPAR) {
+      setItemFinalizadoAguardandoProximo(true);
+      setStatusItem('S');
+      console.log(
+        `🅢 Item ${itemAtivo.SEQUENCIA} bipado localmente (${novoBipado}/${itemAtivo.QTD_BIPAR}) — aguardando clique em "Próximo Item"`
+      );
+      return;
+    }
+
+    setEtapa('LOTE');
+    setTimeout(() => inputLoteRef.current?.focus(), 100);
   };
 
-  // ==================== ETAPA 5: ID ÚNICO ====================
-
-  const registrarBipagemIdUnico = useCallback(
-    (id: string, permitirRepetido: boolean) => {
-      if (!itemAtivo) return;
-
-      if (!permitirRepetido && idsUnicos.includes(id)) {
-        Alert.alert(
-          'Sequencial já bipado',
-          `O ID Único "${id}" já foi bipado para este item.\n\nDeseja continuar mesmo assim (contar a bipagem repetida)?`,
-          [
-            { text: 'Não', style: 'cancel' },
-            {
-              text: 'Sim',
-              onPress: () => {
-                registrarBipagemIdUnico(id, true);
-              },
-            },
-          ]
-        );
-        return;
-      }
-
-      const novoBipado = Math.min(itemAtivo.BIPADO + 1, itemAtivo.QTD_BIPAR);
-
-      const itemAtualizado: ItemComBipe = {
-        ...itemAtivo,
-        BIPADO: novoBipado,
-      };
-      const novosIds = [...idsUnicos, id];
-
-      setItemAtivo(itemAtualizado);
-      setIdsUnicos(novosIds);
-
-      salvarProgressoItemAtual(novoBipado, etapaRef.current, novosIds);
-
-      setIdUnico('');
-      bufferIdUnicoRef.current = '';
-
-      if (novoBipado >= itemAtivo.QTD_BIPAR) {
-        // ============================================================
-        // ✅ BIPOU A ÚLTIMA UNIDADE → NÃO pula automaticamente.
-        //    Apenas marca o item como "finalizado localmente" e
-        //    aguarda o operador clicar em "Próximo Item" para:
-        //      - Atualizar AD_SEPARACAOWMS (VOLUMES + STATUS='S')
-        //      - Limpar progresso local
-        //      - Avançar para o próximo item
-        // ============================================================
-        setItemFinalizadoAguardandoProximo(true);
-        setStatusItem('S');
-        console.log(
-          `🅢 Item ${itemAtivo.SEQUENCIA} bipado localmente (${novoBipado}/${itemAtivo.QTD_BIPAR}) — aguardando clique em "Próximo Item"`
-        );
-        return;
-      }
-
-      setTimeout(() => inputIdUnicoRef.current?.focus(), 50);
-    },
-    [
-      itemAtivo,
-      idsUnicos,
-      salvarProgressoItemAtual,
-    ]
-  );
-
-  const confirmarIdUnico = (idInformado?: string) => {
-    registerUserActivity();
-
-    if (bufferIdUnicoTimerRef.current) {
-      clearTimeout(bufferIdUnicoTimerRef.current);
-      bufferIdUnicoTimerRef.current = null;
-    }
-
-    if (!itemAtivo) {
-      setIdUnico('');
-      bufferIdUnicoRef.current = '';
-      Alert.alert('Atenção', 'Nenhum item ativo para separar.');
-      inputIdUnicoRef.current?.focus();
-      return;
-    }
-
-    if (itemAtivoCompleto) {
-      setIdUnico('');
-      bufferIdUnicoRef.current = '';
-      Alert.alert(
-        'Item já completo',
-        `Ref ${itemAtivo.REFERENCIA} / Lote ${itemAtivo.LOTE} já foi bipado.`
-      );
-      inputIdUnicoRef.current?.focus();
-      return;
-    }
-
-    const id = (
-      idInformado ??
-      bufferIdUnicoRef.current ??
-      idUnico
-    ).trim();
-
-    setIdUnico('');
-    bufferIdUnicoRef.current = '';
-
-    if (!id) {
-      Alert.alert('ID Único', 'Bipe o ID Único.');
-      inputIdUnicoRef.current?.focus();
-      return;
-    }
-
-    if (id.length < ID_UNICO_MIN_LEN) {
-      Alert.alert(
-        'ID Único inválido',
-        `O ID Único precisa ter no mínimo ${ID_UNICO_MIN_LEN} caracteres.\n\nBipado: "${id}" (${id.length} caracteres).`
-      );
-      inputIdUnicoRef.current?.focus();
-      return;
-    }
-
-    registrarBipagemIdUnico(id, false);
-  };
-
-  // ==================== PRÓXIMO ITEM (NOVO) ====================
-  //
-  // Só habilitado quando o item atual está 100% bipado.
-  // Ao clicar:
-  //   1. Atualiza AD_SEPARACAOWMS (VOLUMES + STATUS='S')
-  //   2. Limpa progresso local do item
-  //   3. Pula para o próximo item da tarefa
+  // ==================== PRÓXIMO ITEM ====================
 
   const handleProximoItem = useCallback(async () => {
     if (!itemAtivo || avancando) return;
+    pararPolling();
 
     if (itemAtivo.BIPADO < itemAtivo.QTD_BIPAR) {
       Alert.alert(
@@ -1085,7 +887,6 @@ export default function SeparacaoItemScreen() {
 
       const volumes = `${itemAtivo.BIPADO} / ${itemAtivo.QTD_BIPAR}`;
 
-      // ✅ UPDATE em AD_SEPARACAOWMS: VOLUMES + STATUS='S'
       await marcarSeparacaoFinalizada(
         nutarefa,
         itemAtivo.SEQUENCIA,
@@ -1096,10 +897,8 @@ export default function SeparacaoItemScreen() {
         `🅢 Item ${itemAtivo.SEQUENCIA} → STATUS='S' + VOLUMES="${volumes}"`
       );
 
-      // Limpa progresso local do item concluído
       await limparProgressoItem(nutarefa, itemAtivo.SEQUENCIA);
 
-      // Reseta flag e avança para o próximo item
       setItemFinalizadoAguardandoProximo(false);
 
       await tentarProximoItem();
@@ -1120,11 +919,13 @@ export default function SeparacaoItemScreen() {
     nutarefa,
     limparProgressoItem,
     tentarProximoItem,
+    pararPolling,
   ]);
 
-  // ==================== CONCLUIR (em lote, todos os itens) ====================
+  // ==================== CONCLUIR ====================
 
   const handleConcluir = async () => {
+    pararPolling();
     if (!todosBipados || concluindo) return;
 
     if (!session?.username) {
@@ -1219,7 +1020,6 @@ export default function SeparacaoItemScreen() {
         return;
       }
 
-      // Busca todas as sequências já bipadas da tarefa
       const sequencias = await listarSequenciasBipadasWMS(nutarefa);
 
       if (sequencias.length === 0) {
@@ -1236,7 +1036,6 @@ export default function SeparacaoItemScreen() {
       );
       console.log(`📦 Sequências a mover: ${sequencias.join(', ')}`);
 
-      // Move o estoque item a item (dispara MOVESTOQUE + FINALIZA)
       for (const seq of sequencias) {
         const itemDb = await buscarItemTarefaWMS(nutarefa, seq);
         if (!itemDb) {
@@ -1254,15 +1053,12 @@ export default function SeparacaoItemScreen() {
           QTDDEST: itemDb.QTDDEST,
         });
 
-        // Limpa o progresso do AsyncStorage dessa sequência
         await limparProgressoItem(nutarefa, seq);
       }
 
-      // Verifica se todas as TGWITT da tarefa ficaram 'F'
       const todosOk = await verificarTodosItensFinalizadosWMS(nutarefa);
 
       if (todosOk) {
-        // Busca NUSEPARACAO para fechar a TGWSEP
         let nuseparacao = 0;
         if (itemAtivo) {
           nuseparacao = itemAtivo.NUSEPARACAO;
@@ -1306,9 +1102,10 @@ export default function SeparacaoItemScreen() {
     }
   };
 
-  // ==================== SAIR / REJEITAR (só o item atual com STATUS='A') ====================
+  // ==================== REJEITAR ====================
 
   const handleSair = () => {
+    pararPolling();
     if (rejeitando) return;
 
     if (!itemAtivo) {
@@ -1344,17 +1141,14 @@ export default function SeparacaoItemScreen() {
             try {
               setRejeitando(true);
 
-              await rejeitarSeparacaoWMS(
-                nutarefa,
-                itemAtivo.SEQUENCIA
-              );
+              await rejeitarSeparacaoWMS(nutarefa, itemAtivo.SEQUENCIA);
               console.log(
                 `◀️ Item ${itemAtivo.SEQUENCIA} rejeitado (SITUACAO='A')`
               );
 
               await limparSeparacao(nutarefa, itemAtivo.SEQUENCIA);
               console.log(
-                `🅧 STATUS='X' gravado na linha da SEQ ${itemAtivo.SEQUENCIA}`
+                `🅲 STATUS='C' gravado na linha da SEQ ${itemAtivo.SEQUENCIA}`
               );
 
               await limparProgressoItem(nutarefa, itemAtivo.SEQUENCIA);
@@ -1406,15 +1200,12 @@ export default function SeparacaoItemScreen() {
     );
   }
 
-  // Modo "aguardando outros operadores" — sem item ativo, mas ainda não todos bipados
   if (!itemAtivo && aguardandoOutros && !todosBipados) {
     return (
       <View style={styles.container}>
         <View style={styles.header}>
           <View style={{ width: 24 }} />
-          <Text style={styles.headerTitle}>
-            Separar Tarefa #{nutarefa}
-          </Text>
+          <Text style={styles.headerTitle}>Separar Tarefa #{nutarefa}</Text>
           <View style={{ width: 24 }} />
         </View>
 
@@ -1435,28 +1226,14 @@ export default function SeparacaoItemScreen() {
     );
   }
 
-  // Modo "todos bipados" — item ativo pode estar nulo, habilita Concluir
   const etapaNumero =
-    etapa === 'PRODUTO'
-      ? '1'
-      : etapa === 'ENDERECO'
-      ? '2'
-      : etapa === 'LOTE'
-      ? '3'
-      : etapa === 'CODIGO'
-      ? '4'
-      : '5';
-
+    etapa === 'ENDERECO' ? '1' : etapa === 'LOTE' ? '2' : '3';
   const etapaNome =
-    etapa === 'PRODUTO'
-      ? 'Produto'
-      : etapa === 'ENDERECO'
+    etapa === 'ENDERECO'
       ? 'Endereço'
       : etapa === 'LOTE'
       ? 'Lote'
-      : etapa === 'CODIGO'
-      ? 'Código de Barras'
-      : 'ID Único';
+      : 'Código de Barras';
 
   const rejeitarHabilitado =
     !!itemAtivo &&
@@ -1465,7 +1242,6 @@ export default function SeparacaoItemScreen() {
     !concluindo &&
     !itemFinalizadoAguardandoProximo;
 
-  // ✅ Botão "Próximo Item": só habilita quando o item está 100% bipado
   const proximoItemHabilitado =
     !!itemAtivo && itemAtivoCompleto && !avancando && !concluindo;
 
@@ -1491,7 +1267,6 @@ export default function SeparacaoItemScreen() {
               const valor = bufferRef.current;
               bufferRef.current = '';
               confirmarCodigo(valor);
-              focarCapture();
             }, 120);
           }}
           autoCorrect={false}
@@ -1531,11 +1306,7 @@ export default function SeparacaoItemScreen() {
             <ActivityIndicator size="small" color="white" />
           ) : (
             <>
-              <Ionicons
-                name="close-circle-outline"
-                size={20}
-                color="white"
-              />
+              <Ionicons name="close-circle-outline" size={20} color="white" />
               <Text style={styles.acaoButtonText}>
                 {statusItem === 'S' && itemFinalizadoAguardandoProximo
                   ? 'Aguard. Próximo'
@@ -1592,7 +1363,7 @@ export default function SeparacaoItemScreen() {
               <Text style={styles.infoLabel}>Qtd. bipar</Text>
               <Text style={[styles.infoValue, styles.infoValueQtd]}>
                 {`${itemAtivo.BIPADO}/${itemAtivo.QTD_BIPAR} ${
-                  itemAtivo.UNIDADE_ESTOQUE || ''
+                  itemAtivo.CODVOLORIG || ''
                 }`}
               </Text>
             </View>
@@ -1624,35 +1395,18 @@ export default function SeparacaoItemScreen() {
               <Text style={styles.etapaLabel}>
                 {itemAtivoCompleto
                   ? 'Item finalizado'
-                  : `Etapa ${etapaNumero} de 5`}
+                  : `Etapa ${etapaNumero} de 3`}
               </Text>
               <Text style={styles.etapaNome}>
-                {itemAtivoCompleto ? 'Pronto para avançar' : etapaNome}
+                {itemAtivoCompleto
+                  ? 'Pronto para avançar'
+                  : etapa === 'ENDERECO'
+                  ? enderecoBipado
+                    ? 'Endereço OK ✓'
+                    : 'Bipe o endereço (1x)'
+                  : `Ciclo ${itemAtivo.BIPADO + 1} de ${itemAtivo.QTD_BIPAR}`}
               </Text>
             </View>
-
-            {!itemAtivoCompleto && etapa === 'PRODUTO' && (
-              <View style={styles.formRow}>
-                <Ionicons name="cube-outline" size={18} color="#FF9800" />
-                <Text style={styles.formLabel}>Produto:</Text>
-                <TextInput
-                  ref={inputProdutoRef}
-                  style={styles.formInputLote}
-                  placeholder="Bipe a referência"
-                  placeholderTextColor="#999"
-                  value={produto}
-                  onChangeText={onChangeProduto}
-                  autoCorrect={false}
-                  autoCapitalize="characters"
-                  showSoftInputOnFocus={false}
-                  caretHidden
-                  contextMenuHidden
-                  selectTextOnFocus={false}
-                  blurOnSubmit={false}
-                  editable={!itemAtivoCompleto}
-                />
-              </View>
-            )}
 
             {!itemAtivoCompleto && etapa === 'ENDERECO' && (
               <View style={styles.formRow}>
@@ -1672,7 +1426,7 @@ export default function SeparacaoItemScreen() {
                   contextMenuHidden
                   selectTextOnFocus={false}
                   blurOnSubmit={false}
-                  editable={!itemAtivoCompleto}
+                  editable={!itemAtivoCompleto && !enderecoBipado}
                 />
               </View>
             )}
@@ -1703,35 +1457,18 @@ export default function SeparacaoItemScreen() {
             {!itemAtivoCompleto && etapa === 'CODIGO' && (
               <View style={styles.formRow}>
                 <Ionicons name="qr-code-outline" size={18} color="#FF9800" />
-                <Text style={styles.formLabel}>Cód. Barras:</Text>
+                <Text style={styles.formLabel}>
+                  {itemAtivo.CODVOLORIG === 'PL'
+                    ? 'Palete:'
+                    : itemAtivo.CODVOLORIG === 'CX'
+                    ? 'Cx. Barras:'
+                    : 'Cód. Barras:'}
+                </Text>
                 <View style={styles.formInputBipeDisplay}>
                   <Text style={styles.formInputBipeText} numberOfLines={1}>
                     {codigoBarras || 'Aguardando bipe...'}
                   </Text>
                 </View>
-              </View>
-            )}
-
-            {!itemAtivoCompleto && etapa === 'IDUNICO' && (
-              <View style={styles.formRow}>
-                <Ionicons name="finger-print" size={18} color="#FF9800" />
-                <Text style={styles.formLabel}>ID Único:</Text>
-                <TextInput
-                  ref={inputIdUnicoRef}
-                  style={styles.formInputLote}
-                  placeholder="Bipe o ID Único"
-                  placeholderTextColor="#999"
-                  value={idUnico}
-                  onChangeText={onChangeIdUnico}
-                  autoCorrect={false}
-                  autoCapitalize="none"
-                  showSoftInputOnFocus={false}
-                  caretHidden
-                  contextMenuHidden
-                  selectTextOnFocus={false}
-                  blurOnSubmit={false}
-                  editable={!itemAtivoCompleto}
-                />
               </View>
             )}
 
@@ -1743,8 +1480,9 @@ export default function SeparacaoItemScreen() {
                   color="#2E7D32"
                 />
                 <Text style={styles.itemCompletoText}>
-                  Item 100% bipado ({itemAtivo.BIPADO}/{itemAtivo.QTD_BIPAR}).
-                  Clique em Próximo Item para confirmar e avançar.
+                  Item 100% bipado ({itemAtivo.BIPADO}/{itemAtivo.QTD_BIPAR}{' '}
+                  {itemAtivo.CODVOLORIG}). Clique em Próximo Item para
+                  confirmar e avançar.
                 </Text>
               </View>
             )}
@@ -1755,25 +1493,18 @@ export default function SeparacaoItemScreen() {
                 activeOpacity={0.8}
                 focusable={false}
                 onPress={() => {
-                  if (etapa === 'PRODUTO') confirmarProduto();
-                  else if (etapa === 'ENDERECO') confirmarEndereco();
+                  if (etapa === 'ENDERECO') confirmarEndereco();
                   else if (etapa === 'LOTE') confirmarLote();
-                  else if (etapa === 'CODIGO') confirmarCodigo();
-                  else confirmarIdUnico();
+                  else confirmarCodigo();
                 }}
               >
                 <Ionicons name="checkmark-circle" size={20} color="white" />
                 <Text style={styles.confirmarButtonText}>
-                  {etapa === 'CODIGO'
-                    ? 'Confirmar bipe'
-                    : etapa === 'IDUNICO'
-                    ? 'Confirmar ID Único'
-                    : 'Confirmar'}
+                  {etapa === 'CODIGO' ? 'Confirmar bipe' : 'Confirmar'}
                 </Text>
               </TouchableOpacity>
             )}
 
-            {/* ✅ NOVO BOTÃO: Próximo Item — abaixo do Confirmar */}
             <TouchableOpacity
               style={[
                 styles.proximoButton,
@@ -1803,7 +1534,6 @@ export default function SeparacaoItemScreen() {
         </>
       )}
 
-      {/* Se todos bipados mas ainda tem item ativo na tela, mostra aviso */}
       {todosBipados && (
         <View style={styles.bipadosContainer}>
           <Ionicons name="checkmark-done-circle" size={20} color="#2E7D32" />
@@ -2102,7 +1832,6 @@ const styles = StyleSheet.create({
     marginLeft: 6,
   },
 
-  // ✅ Estilos do novo botão "Próximo Item"
   proximoButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2116,7 +1845,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#BDBDBD',
   },
 
-  // ✅ Caixa verde quando o item está 100% bipado
   itemCompletoBox: {
     flexDirection: 'row',
     alignItems: 'center',
