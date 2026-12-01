@@ -202,6 +202,12 @@ export default function SeparacaoItemScreen() {
   // STATUS do item atual em AD_SEPARACAOWMS ('A' = pode rejeitar, 'S' = já bipado)
   const [statusItem, setStatusItem] = useState<'A' | 'S' | 'X' | null>(null);
 
+  // ✅ NOVO: indica que o item está 100% bipado localmente, mas o UPDATE
+  // em AD_SEPARACAOWMS ainda não foi disparado (aguarda clique em "Próximo Item")
+  const [itemFinalizadoAguardandoProximo, setItemFinalizadoAguardandoProximo] =
+    useState(false);
+  const [avancando, setAvancando] = useState(false);
+
   // "Todos bipados" = todos os itens da tarefa estão com STATUS='S'
   // (vem do banco, considera o que TODOS os operadores já biparam)
   const [todosBipados, setTodosBipados] = useState(false);
@@ -365,6 +371,7 @@ export default function SeparacaoItemScreen() {
     setIdUnico('');
     setIdsUnicos([]);
     setStatusItem(null);
+    setItemFinalizadoAguardandoProximo(false);
     bufferProdutoRef.current = '';
     bufferEnderecoRef.current = '';
     bufferLoteRef.current = '';
@@ -439,6 +446,7 @@ export default function SeparacaoItemScreen() {
         setLoading(true);
         setError(null);
         setAguardandoOutros(false);
+        setItemFinalizadoAguardandoProximo(false);
         pararPolling();
 
         // Se o item JÁ está com STATUS='S' (foi bipado por alguém antes),
@@ -488,6 +496,18 @@ export default function SeparacaoItemScreen() {
         setItemAtivo(itemComProgresso);
         setIdsUnicos(ids);
 
+        // ✅ Se o item já veio 100% bipado do AsyncStorage, precisa clicar
+        // em "Próximo Item" para disparar o UPDATE em AD_SEPARACAOWMS.
+        const jaCompleto =
+          itemComProgresso.BIPADO >= itemComProgresso.QTD_BIPAR &&
+          itemComProgresso.QTD_BIPAR > 0;
+
+        setItemFinalizadoAguardandoProximo(jaCompleto);
+
+        if (jaCompleto) {
+          setStatusItem('S');
+        }
+
         const itemPendente =
           itemComProgresso.BIPADO < itemComProgresso.QTD_BIPAR;
 
@@ -523,6 +543,7 @@ export default function SeparacaoItemScreen() {
       setAguardandoOutros(false);
       setItemAtivo(null);
       setStatusItem(null);
+      setItemFinalizadoAguardandoProximo(false);
       pararPolling();
       return;
     }
@@ -546,6 +567,7 @@ export default function SeparacaoItemScreen() {
     //    Entra em modo "aguardando" e liga o polling.
     setItemAtivo(null);
     setStatusItem(null);
+    setItemFinalizadoAguardandoProximo(false);
     setAguardandoOutros(true);
     iniciarPollingTodosBipados();
   }, [
@@ -586,12 +608,15 @@ export default function SeparacaoItemScreen() {
 
   useEffect(() => {
     if (sessionLoading || loading || error || !itemAtivo) return;
+    // Se o item está completo, foca o botão "Próximo Item" (visual)
+    if (itemAtivo.BIPADO >= itemAtivo.QTD_BIPAR) return;
     focarEtapaAtual(etapa);
   }, [sessionLoading, loading, error, etapa, itemAtivo, focarEtapaAtual]);
 
   useFocusEffect(
     useCallback(() => {
       if (!sessionLoading && !loading && !error && itemAtivo) {
+        if (itemAtivo.BIPADO >= itemAtivo.QTD_BIPAR) return;
         focarEtapaAtual(etapa);
       }
     }, [sessionLoading, loading, error, etapa, itemAtivo, focarEtapaAtual])
@@ -958,36 +983,18 @@ export default function SeparacaoItemScreen() {
 
       if (novoBipado >= itemAtivo.QTD_BIPAR) {
         // ============================================================
-        // BIPOU A ÚLTIMA UNIDADE → STATUS='S' + VOLUMES, e pula pro próximo
+        // ✅ BIPOU A ÚLTIMA UNIDADE → NÃO pula automaticamente.
+        //    Apenas marca o item como "finalizado localmente" e
+        //    aguarda o operador clicar em "Próximo Item" para:
+        //      - Atualizar AD_SEPARACAOWMS (VOLUMES + STATUS='S')
+        //      - Limpar progresso local
+        //      - Avançar para o próximo item
         // ============================================================
-        (async () => {
-          try {
-            const volumes = `${novoBipado} / ${itemAtivo.QTD_BIPAR}`;
-            await marcarSeparacaoFinalizada(
-              nutarefa,
-              itemAtivo.SEQUENCIA,
-              volumes
-            );
-            setStatusItem('S');
-            console.log(
-              `🅢 Item ${itemAtivo.SEQUENCIA} → STATUS='S' + VOLUMES="${volumes}"`
-            );
-
-            // Limpa o progresso do item que acabou de ser concluído
-            await limparProgressoItem(nutarefa, itemAtivo.SEQUENCIA);
-
-            // Pula automático pro próximo
-            await tentarProximoItem();
-          } catch (err) {
-            console.error('❌ Erro ao marcar item como bipado:', err);
-            Alert.alert(
-              'Erro',
-              err instanceof Error
-                ? err.message
-                : 'Não foi possível finalizar a bipagem do item.'
-            );
-          }
-        })();
+        setItemFinalizadoAguardandoProximo(true);
+        setStatusItem('S');
+        console.log(
+          `🅢 Item ${itemAtivo.SEQUENCIA} bipado localmente (${novoBipado}/${itemAtivo.QTD_BIPAR}) — aguardando clique em "Próximo Item"`
+        );
         return;
       }
 
@@ -996,10 +1003,7 @@ export default function SeparacaoItemScreen() {
     [
       itemAtivo,
       idsUnicos,
-      nutarefa,
       salvarProgressoItemAtual,
-      limparProgressoItem,
-      tentarProximoItem,
     ]
   );
 
@@ -1056,6 +1060,67 @@ export default function SeparacaoItemScreen() {
 
     registrarBipagemIdUnico(id, false);
   };
+
+  // ==================== PRÓXIMO ITEM (NOVO) ====================
+  //
+  // Só habilitado quando o item atual está 100% bipado.
+  // Ao clicar:
+  //   1. Atualiza AD_SEPARACAOWMS (VOLUMES + STATUS='S')
+  //   2. Limpa progresso local do item
+  //   3. Pula para o próximo item da tarefa
+
+  const handleProximoItem = useCallback(async () => {
+    if (!itemAtivo || avancando) return;
+
+    if (itemAtivo.BIPADO < itemAtivo.QTD_BIPAR) {
+      Alert.alert(
+        'Item incompleto',
+        `Bipe todas as unidades deste item antes de avançar (${itemAtivo.BIPADO}/${itemAtivo.QTD_BIPAR}).`
+      );
+      return;
+    }
+
+    try {
+      setAvancando(true);
+
+      const volumes = `${itemAtivo.BIPADO} / ${itemAtivo.QTD_BIPAR}`;
+
+      // ✅ UPDATE em AD_SEPARACAOWMS: VOLUMES + STATUS='S'
+      await marcarSeparacaoFinalizada(
+        nutarefa,
+        itemAtivo.SEQUENCIA,
+        volumes
+      );
+      setStatusItem('S');
+      console.log(
+        `🅢 Item ${itemAtivo.SEQUENCIA} → STATUS='S' + VOLUMES="${volumes}"`
+      );
+
+      // Limpa progresso local do item concluído
+      await limparProgressoItem(nutarefa, itemAtivo.SEQUENCIA);
+
+      // Reseta flag e avança para o próximo item
+      setItemFinalizadoAguardandoProximo(false);
+
+      await tentarProximoItem();
+    } catch (err) {
+      console.error('❌ Erro ao avançar para o próximo item:', err);
+      Alert.alert(
+        'Erro',
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível finalizar a bipagem do item.'
+      );
+    } finally {
+      setAvancando(false);
+    }
+  }, [
+    itemAtivo,
+    avancando,
+    nutarefa,
+    limparProgressoItem,
+    tentarProximoItem,
+  ]);
 
   // ==================== CONCLUIR (em lote, todos os itens) ====================
 
@@ -1251,6 +1316,14 @@ export default function SeparacaoItemScreen() {
       return;
     }
 
+    if (statusItem === 'S' && itemFinalizadoAguardandoProximo) {
+      Alert.alert(
+        'Item já bipado',
+        'Este item já foi bipado por completo. Clique em "Próximo Item" para avançar.'
+      );
+      return;
+    }
+
     if (statusItem === 'S') {
       Alert.alert(
         'Item já bipado',
@@ -1386,7 +1459,15 @@ export default function SeparacaoItemScreen() {
       : 'ID Único';
 
   const rejeitarHabilitado =
-    !!itemAtivo && statusItem === 'A' && !rejeitando && !concluindo;
+    !!itemAtivo &&
+    statusItem === 'A' &&
+    !rejeitando &&
+    !concluindo &&
+    !itemFinalizadoAguardandoProximo;
+
+  // ✅ Botão "Próximo Item": só habilita quando o item está 100% bipado
+  const proximoItemHabilitado =
+    !!itemAtivo && itemAtivoCompleto && !avancando && !concluindo;
 
   return (
     <View style={styles.container}>
@@ -1456,7 +1537,11 @@ export default function SeparacaoItemScreen() {
                 color="white"
               />
               <Text style={styles.acaoButtonText}>
-                {statusItem === 'S' ? 'Item já bipado' : 'Rejeitar'}
+                {statusItem === 'S' && itemFinalizadoAguardandoProximo
+                  ? 'Aguard. Próximo'
+                  : statusItem === 'S'
+                  ? 'Item já bipado'
+                  : 'Rejeitar'}
               </Text>
             </>
           )}
@@ -1536,11 +1621,17 @@ export default function SeparacaoItemScreen() {
 
           <View style={styles.formContainer}>
             <View style={styles.etapaHeader}>
-              <Text style={styles.etapaLabel}>Etapa {etapaNumero} de 5</Text>
-              <Text style={styles.etapaNome}>{etapaNome}</Text>
+              <Text style={styles.etapaLabel}>
+                {itemAtivoCompleto
+                  ? 'Item finalizado'
+                  : `Etapa ${etapaNumero} de 5`}
+              </Text>
+              <Text style={styles.etapaNome}>
+                {itemAtivoCompleto ? 'Pronto para avançar' : etapaNome}
+              </Text>
             </View>
 
-            {etapa === 'PRODUTO' && (
+            {!itemAtivoCompleto && etapa === 'PRODUTO' && (
               <View style={styles.formRow}>
                 <Ionicons name="cube-outline" size={18} color="#FF9800" />
                 <Text style={styles.formLabel}>Produto:</Text>
@@ -1563,7 +1654,7 @@ export default function SeparacaoItemScreen() {
               </View>
             )}
 
-            {etapa === 'ENDERECO' && (
+            {!itemAtivoCompleto && etapa === 'ENDERECO' && (
               <View style={styles.formRow}>
                 <Ionicons name="location-outline" size={18} color="#FF9800" />
                 <Text style={styles.formLabel}>Endereço:</Text>
@@ -1586,7 +1677,7 @@ export default function SeparacaoItemScreen() {
               </View>
             )}
 
-            {etapa === 'LOTE' && (
+            {!itemAtivoCompleto && etapa === 'LOTE' && (
               <View style={styles.formRow}>
                 <Ionicons name="barcode-outline" size={18} color="#FF9800" />
                 <Text style={styles.formLabel}>Lote:</Text>
@@ -1609,7 +1700,7 @@ export default function SeparacaoItemScreen() {
               </View>
             )}
 
-            {etapa === 'CODIGO' && (
+            {!itemAtivoCompleto && etapa === 'CODIGO' && (
               <View style={styles.formRow}>
                 <Ionicons name="qr-code-outline" size={18} color="#FF9800" />
                 <Text style={styles.formLabel}>Cód. Barras:</Text>
@@ -1621,7 +1712,7 @@ export default function SeparacaoItemScreen() {
               </View>
             )}
 
-            {etapa === 'IDUNICO' && (
+            {!itemAtivoCompleto && etapa === 'IDUNICO' && (
               <View style={styles.formRow}>
                 <Ionicons name="finger-print" size={18} color="#FF9800" />
                 <Text style={styles.formLabel}>ID Único:</Text>
@@ -1644,34 +1735,76 @@ export default function SeparacaoItemScreen() {
               </View>
             )}
 
+            {itemAtivoCompleto && (
+              <View style={styles.itemCompletoBox}>
+                <Ionicons
+                  name="checkmark-done-circle"
+                  size={22}
+                  color="#2E7D32"
+                />
+                <Text style={styles.itemCompletoText}>
+                  Item 100% bipado ({itemAtivo.BIPADO}/{itemAtivo.QTD_BIPAR}).
+                  Clique em Próximo Item para confirmar e avançar.
+                </Text>
+              </View>
+            )}
+
+            {!itemAtivoCompleto && (
+              <TouchableOpacity
+                style={styles.confirmarButton}
+                activeOpacity={0.8}
+                focusable={false}
+                onPress={() => {
+                  if (etapa === 'PRODUTO') confirmarProduto();
+                  else if (etapa === 'ENDERECO') confirmarEndereco();
+                  else if (etapa === 'LOTE') confirmarLote();
+                  else if (etapa === 'CODIGO') confirmarCodigo();
+                  else confirmarIdUnico();
+                }}
+              >
+                <Ionicons name="checkmark-circle" size={20} color="white" />
+                <Text style={styles.confirmarButtonText}>
+                  {etapa === 'CODIGO'
+                    ? 'Confirmar bipe'
+                    : etapa === 'IDUNICO'
+                    ? 'Confirmar ID Único'
+                    : 'Confirmar'}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {/* ✅ NOVO BOTÃO: Próximo Item — abaixo do Confirmar */}
             <TouchableOpacity
-              style={styles.confirmarButton}
+              style={[
+                styles.proximoButton,
+                !proximoItemHabilitado && styles.proximoButtonDisabled,
+              ]}
               activeOpacity={0.8}
               focusable={false}
-              disabled={itemAtivoCompleto}
-              onPress={() => {
-                if (etapa === 'PRODUTO') confirmarProduto();
-                else if (etapa === 'ENDERECO') confirmarEndereco();
-                else if (etapa === 'LOTE') confirmarLote();
-                else if (etapa === 'CODIGO') confirmarCodigo();
-                else confirmarIdUnico();
-              }}
+              disabled={!proximoItemHabilitado}
+              onPress={handleProximoItem}
             >
-              <Ionicons name="checkmark-circle" size={20} color="white" />
-              <Text style={styles.confirmarButtonText}>
-                {etapa === 'CODIGO'
-                  ? 'Confirmar bipe'
-                  : etapa === 'IDUNICO'
-                  ? 'Confirmar ID Único'
-                  : 'Confirmar'}
-              </Text>
+              {avancando ? (
+                <ActivityIndicator size="small" color="white" />
+              ) : (
+                <>
+                  <Ionicons
+                    name="arrow-forward-circle"
+                    size={20}
+                    color="white"
+                  />
+                  <Text style={styles.confirmarButtonText}>
+                    Próximo Item
+                  </Text>
+                </>
+              )}
             </TouchableOpacity>
           </View>
         </>
       )}
 
       {/* Se todos bipados mas ainda tem item ativo na tela, mostra aviso */}
-      {todosBipados && itemAtivo && (
+      {todosBipados && (
         <View style={styles.bipadosContainer}>
           <Ionicons name="checkmark-done-circle" size={20} color="#2E7D32" />
           <Text style={styles.bipadosText}>
@@ -1967,6 +2100,40 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     fontSize: 15,
     marginLeft: 6,
+  },
+
+  // ✅ Estilos do novo botão "Próximo Item"
+  proximoButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#1976D2',
+    paddingVertical: 12,
+    borderRadius: 8,
+    marginTop: 8,
+  },
+  proximoButtonDisabled: {
+    backgroundColor: '#BDBDBD',
+  },
+
+  // ✅ Caixa verde quando o item está 100% bipado
+  itemCompletoBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#E8F5E9',
+    borderWidth: 1,
+    borderColor: '#2E7D32',
+    borderRadius: 6,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginTop: 4,
+    gap: 8,
+  },
+  itemCompletoText: {
+    color: '#2E7D32',
+    fontWeight: '600',
+    fontSize: 13,
+    flex: 1,
   },
 
   bipadosContainer: {
