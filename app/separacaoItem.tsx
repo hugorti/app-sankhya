@@ -220,6 +220,7 @@ export default function SeparacaoItemScreen() {
   const [itemFinalizadoAguardandoProximo, setItemFinalizadoAguardandoProximo] =
     useState(false);
   const [avancando, setAvancando] = useState(false);
+  const [autoAvancando, setAutoAvancando] = useState(false);
 
   const [todosBipados, setTodosBipados] = useState(false);
   const [aguardandoOutros, setAguardandoOutros] = useState(false);
@@ -256,6 +257,9 @@ export default function SeparacaoItemScreen() {
 
   const carregandoRef = useRef(false);
   const seqCarregadaRef = useRef<number | null>(null);
+
+  // Ref para disparar o "Próximo Item" automaticamente após o último bipe
+  const handleProximoItemRef = useRef<null | (() => Promise<void>)>(null);
 
   const etapaRef = useRef<Etapa>('ENDERECO');
   useEffect(() => {
@@ -367,6 +371,7 @@ export default function SeparacaoItemScreen() {
     setCodigoBarras('');
     setStatusItem(null);
     setItemFinalizadoAguardandoProximo(false);
+    setAutoAvancando(false);
     bufferEnderecoRef.current = '';
     bufferLoteRef.current = '';
     bufferRef.current = '';
@@ -447,6 +452,7 @@ export default function SeparacaoItemScreen() {
         setError(null);
         setAguardandoOutros(false);
         setItemFinalizadoAguardandoProximo(false);
+        setAutoAvancando(false);
         pararPolling();
 
         const statusExistente = await buscarStatusSeparacaoWMS(nutarefa, seq);
@@ -711,7 +717,7 @@ export default function SeparacaoItemScreen() {
     }
 
     bufferEnderecoRef.current = '';
-    setEndereco('');       // ⬅️ LIMPA O INPUT
+    setEndereco(''); // ⬅️ LIMPA O INPUT
     setEnderecoBipado(true);
     salvarProgressoItemAtual(itemAtivo.BIPADO, 'LOTE', true);
     setEtapa('LOTE');
@@ -767,18 +773,25 @@ export default function SeparacaoItemScreen() {
     }
 
     bufferLoteRef.current = '';
-    setLote('');           // ⬅️ LIMPA O INPUT
+    setLote(''); // ⬅️ LIMPA O INPUT
     setEtapa('CODIGO');
     setTimeout(() => inputCaptureRef.current?.focus(), 100);
   };
 
   // ==================== ETAPA 3: CÓDIGO DE BARRAS (Nx) ====================
 
+  // Retorna o rótulo curto com artigo correto: "o PL", "a CX", "a UN"
   const rotuloUnidade = (): string => {
-    if (!itemAtivo) return 'Código de barras';
-    if (itemAtivo.CODVOLORIG === 'PL') return 'Palete';
-    if (itemAtivo.CODVOLORIG === 'CX') return 'Caixa';
-    return 'Código de barras';
+    const vol = (itemAtivo?.CODVOLORIG || 'UN').toUpperCase();
+    if (vol === 'PL') return 'o PL';
+    if (vol === 'CX') return 'a CX';
+    return 'a UN';
+  };
+
+  // Retorna apenas a sigla da unidade: "PL", "CX", "UN"
+  const siglaUnidade = (): string => {
+    const vol = (itemAtivo?.CODVOLORIG || 'UN').toUpperCase();
+    return vol || 'UN';
   };
 
   const confirmarCodigo = (codigoInformado?: string) => {
@@ -820,8 +833,8 @@ export default function SeparacaoItemScreen() {
 
     if (!codigo) {
       Alert.alert(
-        rotuloUnidade(),
-        `Bipe o código do ${rotuloUnidade().toLowerCase()}.`
+        `Bipe ${rotuloUnidade()}`,
+        `Bipe ${rotuloUnidade()} (${siglaUnidade()}).`
       );
       focarCapture();
       return;
@@ -838,7 +851,7 @@ export default function SeparacaoItemScreen() {
 
     if (codigo !== esperado) {
       Alert.alert(
-        `${rotuloUnidade()} inválido`,
+        `Bipe ${rotuloUnidade()} inválido`,
         `Esperado: ${itemAtivo.CODBARRA}\nBipado: ${codigo}`
       );
       focarCapture();
@@ -859,8 +872,14 @@ export default function SeparacaoItemScreen() {
       setItemFinalizadoAguardandoProximo(true);
       setStatusItem('S');
       console.log(
-        `🅢 Item ${itemAtivo.SEQUENCIA} bipado localmente (${novoBipado}/${itemAtivo.QTD_BIPAR}) — aguardando clique em "Próximo Item"`
+        `🅢 Item ${itemAtivo.SEQUENCIA} bipado completo (${novoBipado}/${itemAtivo.QTD_BIPAR}) — avançando automaticamente`
       );
+
+      // Auto-avanço: dispara o "Próximo Item" após o último bipe
+      setAutoAvancando(true);
+      setTimeout(() => {
+        handleProximoItemRef.current?.();
+      }, 400);
       return;
     }
 
@@ -871,7 +890,10 @@ export default function SeparacaoItemScreen() {
   // ==================== PRÓXIMO ITEM ====================
 
   const handleProximoItem = useCallback(async () => {
-    if (!itemAtivo || avancando) return;
+    if (!itemAtivo) return;
+    // Permite o auto-avanço, mas evita duplicidade em clique manual
+    if (avancando && !autoAvancando) return;
+
     pararPolling();
 
     if (itemAtivo.BIPADO < itemAtivo.QTD_BIPAR) {
@@ -912,15 +934,22 @@ export default function SeparacaoItemScreen() {
       );
     } finally {
       setAvancando(false);
+      setAutoAvancando(false);
     }
   }, [
     itemAtivo,
     avancando,
+    autoAvancando,
     nutarefa,
     limparProgressoItem,
     tentarProximoItem,
     pararPolling,
   ]);
+
+  // Sincroniza a ref com o handleProximoItem mais recente
+  useEffect(() => {
+    handleProximoItemRef.current = handleProximoItem;
+  }, [handleProximoItem]);
 
   // ==================== CONCLUIR ====================
 
@@ -1116,7 +1145,7 @@ export default function SeparacaoItemScreen() {
     if (statusItem === 'S' && itemFinalizadoAguardandoProximo) {
       Alert.alert(
         'Item já bipado',
-        'Este item já foi bipado por completo. Clique em "Próximo Item" para avançar.'
+        'Este item já foi bipado por completo. Aguarde o avanço automático ou clique em "Próximo Item".'
       );
       return;
     }
@@ -1243,7 +1272,11 @@ export default function SeparacaoItemScreen() {
     !itemFinalizadoAguardandoProximo;
 
   const proximoItemHabilitado =
-    !!itemAtivo && itemAtivoCompleto && !avancando && !concluindo;
+    !!itemAtivo &&
+    itemAtivoCompleto &&
+    !avancando &&
+    !concluindo &&
+    !autoAvancando;
 
   return (
     <View style={styles.container}>
@@ -1371,9 +1404,9 @@ export default function SeparacaoItemScreen() {
 
           <View style={styles.itemInfoBar}>
             <View style={styles.itemInfoCol}>
-              <Text style={styles.itemInfoLabel}>Produto</Text>
+              <Text style={styles.itemInfoLabel}>Código</Text>
               <Text style={styles.itemInfoValue} numberOfLines={1}>
-                {itemAtivo.REFERENCIA}
+                {itemAtivo.CODPROD}
               </Text>
             </View>
             <View style={styles.itemInfoCol}>
@@ -1390,6 +1423,13 @@ export default function SeparacaoItemScreen() {
             </View>
           </View>
 
+          <View style={styles.descricaoBar}>
+            <Ionicons name="cube-outline" size={16} color="#E65100" />
+            <Text style={styles.descricaoText} numberOfLines={2}>
+              {itemAtivo.DESCRPROD || 'Sem descrição'}
+            </Text>
+          </View>
+
           <View style={styles.formContainer}>
             <View style={styles.etapaHeader}>
               <Text style={styles.etapaLabel}>
@@ -1399,12 +1439,14 @@ export default function SeparacaoItemScreen() {
               </Text>
               <Text style={styles.etapaNome}>
                 {itemAtivoCompleto
-                  ? 'Pronto para avançar'
+                  ? 'Avançando automaticamente...'
                   : etapa === 'ENDERECO'
                   ? enderecoBipado
                     ? 'Endereço OK ✓'
                     : 'Bipe o endereço (1x)'
-                  : `Ciclo ${itemAtivo.BIPADO + 1} de ${itemAtivo.QTD_BIPAR}`}
+                  : `Bipe ${rotuloUnidade()} · Ciclo ${
+                      itemAtivo.BIPADO + 1
+                    } de ${itemAtivo.QTD_BIPAR}`}
               </Text>
             </View>
 
@@ -1457,16 +1499,10 @@ export default function SeparacaoItemScreen() {
             {!itemAtivoCompleto && etapa === 'CODIGO' && (
               <View style={styles.formRow}>
                 <Ionicons name="qr-code-outline" size={18} color="#FF9800" />
-                <Text style={styles.formLabel}>
-                  {itemAtivo.CODVOLORIG === 'PL'
-                    ? 'Palete:'
-                    : itemAtivo.CODVOLORIG === 'CX'
-                    ? 'Cx. Barras:'
-                    : 'Cód. Barras:'}
-                </Text>
+                <Text style={styles.formLabel}>Bipe {rotuloUnidade()}:</Text>
                 <View style={styles.formInputBipeDisplay}>
                   <Text style={styles.formInputBipeText} numberOfLines={1}>
-                    {codigoBarras || 'Aguardando bipe...'}
+                    {codigoBarras || `Aguardando bipe ${rotuloUnidade()}...`}
                   </Text>
                 </View>
               </View>
@@ -1481,8 +1517,7 @@ export default function SeparacaoItemScreen() {
                 />
                 <Text style={styles.itemCompletoText}>
                   Item 100% bipado ({itemAtivo.BIPADO}/{itemAtivo.QTD_BIPAR}{' '}
-                  {itemAtivo.CODVOLORIG}). Clique em Próximo Item para
-                  confirmar e avançar.
+                  {itemAtivo.CODVOLORIG}). Avançando para o próximo item...
                 </Text>
               </View>
             )}
@@ -1515,7 +1550,7 @@ export default function SeparacaoItemScreen() {
               disabled={!proximoItemHabilitado}
               onPress={handleProximoItem}
             >
-              {avancando ? (
+              {avancando || autoAvancando ? (
                 <ActivityIndicator size="small" color="white" />
               ) : (
                 <>
@@ -1748,6 +1783,23 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   itemInfoValue: { fontSize: 13, color: '#333', fontWeight: '700' },
+
+  descricaoBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: '#FFF8E1',
+    borderTopWidth: 1,
+    borderTopColor: '#FFE0B2',
+    gap: 8,
+  },
+  descricaoText: {
+    flex: 1,
+    fontSize: 13,
+    color: '#4E342E',
+    fontWeight: '600',
+  },
 
   formContainer: {
     backgroundColor: 'white',
